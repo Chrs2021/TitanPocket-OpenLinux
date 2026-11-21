@@ -35,13 +35,13 @@ console before the display driver binds.
 ---
  drivers/soc/mediatek/Kconfig            |   44 +
  drivers/soc/mediatek/Makefile           |    4 +
- drivers/soc/mediatek/mt6771-scp.c       | 1380 ++++++++++++++
- drivers/soc/mediatek/mt6771-spm.c       | 2326 +++++++++++++++++++++++
+ drivers/soc/mediatek/mt6771-scp.c       | 1380 +++++++++++++
+ drivers/soc/mediatek/mt6771-spm.c       | 2342 +++++++++++++++++++++++
  drivers/soc/mediatek/mtk-lk-fb.c        |  249 +++
  drivers/soc/mediatek/mtk-mcdi.c         |  264 +++
  include/linux/soc/mediatek/mt6771-spm.h |   14 +
  include/linux/soc/mediatek/mtk-mcdi.h   |   17 +
- 8 files changed, 4298 insertions(+)
+ 8 files changed, 4314 insertions(+)
 
 diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
 index 1b7afb19ccd637471ad82ad833f589cb0f9405b1..cc73ddf801462547795930636f466c91eb5a83e9 100644
@@ -1511,10 +1511,10 @@ index 0000000000000000000000000000000000000000..b5c7ca4d1bbcc185f4d6f3a5f97f6df5
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/soc/mediatek/mt6771-spm.c b/drivers/soc/mediatek/mt6771-spm.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..b470414b8e97bc44a711110c8cf2c2fa57e91e47
+index 0000000000000000000000000000000000000000..2230d25aca1c2710ff3be43e25ec6a727ae6c373
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6771-spm.c
-@@ -0,0 +1,2326 @@
+@@ -0,0 +1,2342 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MT6771 SPM: resource requests and system suspend.
@@ -1669,6 +1669,8 @@ index 0000000000000000000000000000000000000000..b470414b8e97bc44a711110c8cf2c2fa
 + * down.
 + */
 +#define SPM_SUSPEND_FLAGS	0x80098
++/* the Vcore/DRAM OPP a suspend went in at (dynamic Vcore), for its log line; -1 unknown */
++static int vcorefs_sleep_opp = -1;
 +#define PCM_WDT_SEC		30
 +#define PCM_TIMER_MAX		(0xffffffff - PCM_WDT_SEC * 32768)	/* ATF's clamp */
 +
@@ -3361,11 +3363,11 @@ index 0000000000000000000000000000000000000000..b470414b8e97bc44a711110c8cf2c2fa
 +	regmap_read(spm_regmap, SUBSYS_IDLE_STA, &idle);
 +	regmap_read(spm_regmap, SPM_SRC_MASK, &mask);
 +	regmap_read(spm_regmap, SPM_SRC2_MASK, &mask2);
-+	pr_info("mt6771-spm: %s %d: wake src 0x%lx, r12 0x%x, wake sta 0x%x, r13 0x%x, slept %u ms, debug 0x%x, pc 0x%x, fail 0x%x, pwr 0x%x, src_req 0x%x, req_sta 0x%x/0x%x, idle_sta 0x%x/0x%x, src_mask 0x%x/0x%x, crumbs lost 0x%x, held %d, cpu0 %u kHz\n",
++	pr_info("mt6771-spm: %s %d: wake src 0x%lx, r12 0x%x, wake sta 0x%x, r13 0x%x, slept %u ms, debug 0x%x, pc 0x%x, fail 0x%x, pwr 0x%x, src_req 0x%x, req_sta 0x%x/0x%x, idle_sta 0x%x/0x%x, src_mask 0x%x/0x%x, crumbs lost 0x%x, held %d, cpu0 %u kHz, Vcore OPP %d\n",
 +		sdp ? "sleep-dpidle" : "suspend", ret, wake_src, r12, wake_sta, r13,
 +		(u32)div_u64((u64)timer * 1000, 32768), debug, pc, fail, pwr, src_in,
 +		req_in, req, idle_in, idle, mask, mask2, crumb_failed, crumb_held,
-+		cpufreq_quick_get(0));
++		cpufreq_quick_get(0), vcorefs_sleep_opp);
 +	spm_clk_report();
 +	spm_crumb_report();
 +	if (vs1)
@@ -3673,12 +3675,26 @@ index 0000000000000000000000000000000000000000..b470414b8e97bc44a711110c8cf2c2fa
 +	return ret;
 +}
 +
++/*
++ * Around a system suspend. Stock goes in at whatever OPP it is at (its sleep flags, like ours,
++ * stop DVS and DFS during the sleep; the firmware sets the sleep Vcore itself and restores the
++ * DVS level on the wake). vcore_sleep_hold=1 asks OPP 0 first, as was done while the low OPPs
++ * were untried in sleep.
++ */
++static bool vcore_sleep_hold = true;
++module_param(vcore_sleep_hold, bool, 0644);
++MODULE_PARM_DESC(vcore_sleep_hold, "Ask Vcore/DRAM OPP 0 across a system suspend (1, default) or sleep at the current OPP (0)");
++
 +static void vcorefs_sleep_hold(bool hold)
 +{
 +	mutex_lock(&vcorefs_lock);
-+	sleep_hold = hold;
-+	if (vcorefs_fw)
-+		vcorefs_apply();
++	sleep_hold = hold && vcore_sleep_hold;
++	if (vcorefs_fw) {
++		if (sleep_hold || !hold)
++			vcorefs_apply();
++		if (hold)
++			vcorefs_sleep_opp = vcorefs_opp_hw();
++	}
 +	mutex_unlock(&vcorefs_lock);
 +}
 +

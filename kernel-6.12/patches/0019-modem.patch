@@ -14,8 +14,8 @@ stalled, flushed.
  drivers/net/wwan/Kconfig              |   17 +
  drivers/net/wwan/Makefile             |    1 +
  drivers/net/wwan/mt6771/Makefile      |    2 +
- drivers/net/wwan/mt6771/titan_modem.c | 3322 +++++++++++++++++++++++++
- 4 files changed, 3342 insertions(+)
+ drivers/net/wwan/mt6771/titan_modem.c | 3455 +++++++++++++++++++++++++
+ 4 files changed, 3475 insertions(+)
 
 diff --git a/drivers/net/wwan/Kconfig b/drivers/net/wwan/Kconfig
 index 410b0245114e892808f1a445e34f954376e5d2ae..e718ce454cde5d17f54ef242e216dad27b54fcf1 100644
@@ -64,10 +64,10 @@ index 0000000000000000000000000000000000000000..b87597741f71a6f66c8690096673e8a3
 +obj-$(CONFIG_MTK_MT6771_MODEM) += titan_modem.o
 diff --git a/drivers/net/wwan/mt6771/titan_modem.c b/drivers/net/wwan/mt6771/titan_modem.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a79fc10687
+index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8ef95d539d
 --- /dev/null
 +++ b/drivers/net/wwan/mt6771/titan_modem.c
-@@ -0,0 +1,3322 @@
+@@ -0,0 +1,3455 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MT6771 modem (MD1): power it on, start the image LK left in memory, do
@@ -419,6 +419,18 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +#define AT_TX_MAX		1024	/* AT payload bytes per packet */
 +/* /dev/titan-modem: hand the AT channel to a WWAN port (after handshake 2) */
 +#define TITAN_MD_AT_PORT	_IO('t', 0x01)
++/*
++ * The modem's IPC_RPC_CCCI_LHIF_MAPPING (0x400d), passed on by the file service: a network
++ * interface's uplink queue. As the vendor's ccci_rpc_remap_queue(): LHIF_HWQ_AP_UL_Q0 (2) is
++ * CLDMA queue 0, LHIF_HWQ_AP_UL_Q1 (3, the IMS queue) CLDMA queue 3.
++ */
++struct titan_md_lhif {
++	__u32 net_if;
++	__u32 lhif_q;
++};
++#define TITAN_MD_LHIF_MAP	_IOW('t', 0x02, struct titan_md_lhif)
++#define LHIF_HWQ_AP_UL_Q0	2
++#define LHIF_HWQ_AP_UL_Q1	3
 +
 +/*
 + * The AT channels: 3GPP 27.010 basic mode on CCCI UART2, as Android's
@@ -517,7 +529,10 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +#define CLDMA_GPD_IOC		0x80
 +
 +#define CLDMA_TXQ		4
-+#define CLDMA_TX_GPDS		128		/* queue 0; the others idle */
++#define CLDMA_TX_GPDS		128		/* queue 0 */
++#define CLDMA_TX3_GPDS		64		/* queue 3: IMS, when the modem asks for it */
++/* the uplink descriptors: queue 0's ring, queue 3's, then an idle one each for queues 1 and 2 */
++#define CLDMA_TGPDS		(CLDMA_TX_GPDS + CLDMA_TX3_GPDS + 2)
 +#define CLDMA_RX_GPDS		256
 +#define CLDMA_RX_BUF		3584		/* SKB_4K */
 +#define CCMNI_COUNT		8
@@ -551,6 +566,17 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +	u8 netif_type;		/* interface in bits 0-4 */
 +} __packed;
 +
++/* an uplink ring: one hardware queue's descriptors in tgpd[] */
++struct cldma_txr {
++	u8 q;			/* the CLDMA queue */
++	u32 base, n;		/* its first descriptor and how many */
++	struct sk_buff *skb[CLDMA_TX_GPDS];
++	dma_addr_t dma[CLDMA_TX_GPDS];
++	u32 head, tail;		/* free-running */
++	bool started;
++	u32 watch_tail;
++};
++
 +struct cldma {
 +	void __iomem *ao, *pdn;
 +	int irq;
@@ -558,15 +584,12 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +	struct cldma_rgpd *rgpd;
 +	dma_addr_t tgpd_dma, rgpd_dma;
 +
-+	struct sk_buff *tx_skb[CLDMA_TX_GPDS];
-+	dma_addr_t tx_dma[CLDMA_TX_GPDS];
-+	u32 tx_head, tx_tail;	/* free-running */
++	/* queue 0 and queue 3 */
++	struct cldma_txr txr[2];
 +	/* the uplink watch: no descriptor finished for this long with some in flight */
 +	struct delayed_work tx_watch;
-+	u32 tx_watch_tail;
 +	unsigned int tx_watch_ticks, tx_stalls, tx_flushes;
 +	spinlock_t tx_lock;
-+	bool tx_started;
 +	bool running;
 +
 +	struct sk_buff *rx_skb[CLDMA_RX_GPDS];
@@ -581,6 +604,7 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +struct ccmni {
 +	struct titan_md *md;
 +	u8 id;
++	u8 txq;			/* its CLDMA uplink queue: 0, or 3 as the modem asks */
 +};
 +
 +/* the modem's life on one open of /dev/titan-modem */
@@ -1994,10 +2018,39 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +	return ret ?: count;
 +}
 +
++/* the modem's uplink queue for an interface (IPC_RPC_CCCI_LHIF_MAPPING, from the file service) */
++static long md_lhif_map(struct titan_md *md, void __user *arg)
++{
++	struct titan_md_lhif m;
++	struct cldma *cl = &md->cl;
++	struct net_device *dev;
++	unsigned long flags;
++	u8 q;
++
++	if (copy_from_user(&m, arg, sizeof(m)))
++		return -EFAULT;
++	if (m.lhif_q == LHIF_HWQ_AP_UL_Q0)
++		q = 0;
++	else if (m.lhif_q == LHIF_HWQ_AP_UL_Q1)
++		q = 3;
++	else
++		return -EINVAL;
++	dev = m.net_if < CCMNI_COUNT ? cl->net[m.net_if] : NULL;
++	if (!dev)
++		return -ENODEV;
++	spin_lock_irqsave(&cl->tx_lock, flags);
++	((struct ccmni *)netdev_priv(dev))->txq = q;
++	spin_unlock_irqrestore(&cl->tx_lock, flags);
++	dev_info(md->dev, "%s: uplink queue %u (the modem's queue %u)\n", netdev_name(dev), q, m.lhif_q);
++	return 0;
++}
++
 +static long md_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 +{
 +	struct titan_md *md = f->private_data;
 +
++	if (cmd == TITAN_MD_LHIF_MAP)
++		return cldma ? md_lhif_map(md, (void __user *)arg) : -ENODEV;
 +	if (cmd != TITAN_MD_AT_PORT)
 +		return -ENOTTY;
 +	if (READ_ONCE(md->state) >= MD_EXCEPTION)
@@ -2159,26 +2212,61 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +			netif_wake_queue(cl->net[i]);
 +}
 +
++/* the ring of a CLDMA uplink queue (0 or 3) */
++static struct cldma_txr *cldma_txr(struct cldma *cl, u8 q)
++{
++	return &cl->txr[q == 3];
++}
++
++/* a ring's descriptor (free-running index) in tgpd[], and its bus address */
++static u32 txr_slot(struct cldma_txr *r, u32 i)
++{
++	return r->base + i % r->n;
++}
++
++static dma_addr_t txr_addr(struct cldma *cl, struct cldma_txr *r, u32 i)
++{
++	return cl->tgpd_dma + txr_slot(r, i) * sizeof(*cl->tgpd);
++}
++
++/* queue q's start: a ring from its index i, or queue 1's or 2's idle descriptor */
++static dma_addr_t cldma_ul_addr(struct cldma *cl, int q, bool from_tail)
++{
++	struct cldma_txr *r;
++
++	if (q == 1 || q == 2)
++		return cl->tgpd_dma + (CLDMA_TX_GPDS + CLDMA_TX3_GPDS + q - 1) * sizeof(*cl->tgpd);
++	r = cldma_txr(cl, q);
++	return txr_addr(cl, r, from_tail ? r->tail : r->head);
++}
++
 +static void cldma_tx_clean(struct titan_md *md)
 +{
 +	struct cldma *cl = &md->cl;
 +	unsigned long flags;
++	bool room = false;
++	int k;
 +
 +	spin_lock_irqsave(&cl->tx_lock, flags);
-+	while (cl->tx_tail != cl->tx_head) {
-+		u32 i = cl->tx_tail % CLDMA_TX_GPDS;
-+		struct sk_buff *skb = cl->tx_skb[i];
++	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
++		struct cldma_txr *r = &cl->txr[k];
 +
-+		if (READ_ONCE(cl->tgpd[i].flags) & CLDMA_GPD_HWO)
-+			break;
-+		dma_rmb();
-+		dma_unmap_single(md->dev, cl->tx_dma[i], skb->len, DMA_TO_DEVICE);
-+		dev_sw_netstats_tx_add(skb->dev, 1, skb->len);
-+		cl->tx_skb[i] = NULL;
-+		cl->tx_tail++;
-+		dev_consume_skb_any(skb);
++		while (r->tail != r->head) {
++			u32 i = r->tail % r->n;
++			struct sk_buff *skb = r->skb[i];
++
++			if (READ_ONCE(cl->tgpd[r->base + i].flags) & CLDMA_GPD_HWO)
++				break;
++			dma_rmb();
++			dma_unmap_single(md->dev, r->dma[i], skb->len, DMA_TO_DEVICE);
++			dev_sw_netstats_tx_add(skb->dev, 1, skb->len);
++			r->skb[i] = NULL;
++			r->tail++;
++			dev_consume_skb_any(skb);
++		}
++		room |= r->head - r->tail < r->n - 1;
 +	}
-+	if (cl->tx_head - cl->tx_tail < CLDMA_TX_GPDS - 1)
++	if (room)
 +		ccmni_wake_all(cl);
 +	spin_unlock_irqrestore(&cl->tx_lock, flags);
 +}
@@ -2323,36 +2411,42 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +#define CLDMA_TX_STALL_S	30
 +static bool tx_flush = true;
 +module_param(tx_flush, bool, 0644);
-+MODULE_PARM_DESC(tx_flush, "Drop the uplink ring and restart queue 0 when it stalls");
++MODULE_PARM_DESC(tx_flush, "Drop the uplink rings and restart them when they stall");
 +
 +static void cldma_tx_flush(struct titan_md *md)
 +{
 +	struct cldma *cl = &md->cl;
 +	unsigned long flags;
-+	u32 n = 0, a, v;
++	u32 n = 0, v;
++	int k;
 +
 +	writel(CLDMA_ALL_QUEUES, cl->pdn + CLDMA_UL_STOP_CMD);
 +	if (readl_poll_timeout(cl->pdn + CLDMA_UL_STATUS, v, !(v & CLDMA_ALL_QUEUES),
 +			       1000, 100000))
 +		dev_warn(md->dev, "CLDMA uplink did not stop: status %08x\n", v);
 +	spin_lock_irqsave(&cl->tx_lock, flags);
-+	while (cl->tx_tail != cl->tx_head) {
-+		u32 i = cl->tx_tail % CLDMA_TX_GPDS;
-+		struct sk_buff *skb = cl->tx_skb[i];
++	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
++		struct cldma_txr *r = &cl->txr[k];
++		dma_addr_t a;
 +
-+		WRITE_ONCE(cl->tgpd[i].flags, CLDMA_GPD_IOC);
-+		dma_unmap_single(md->dev, cl->tx_dma[i], skb->len, DMA_TO_DEVICE);
-+		dev_core_stats_tx_dropped_inc(skb->dev);
-+		cl->tx_skb[i] = NULL;
-+		cl->tx_tail++;
-+		dev_kfree_skb_any(skb);
-+		n++;
++		while (r->tail != r->head) {
++			u32 i = r->tail % r->n;
++			struct sk_buff *skb = r->skb[i];
++
++			WRITE_ONCE(cl->tgpd[r->base + i].flags, CLDMA_GPD_IOC);
++			dma_unmap_single(md->dev, r->dma[i], skb->len, DMA_TO_DEVICE);
++			dev_core_stats_tx_dropped_inc(skb->dev);
++			r->skb[i] = NULL;
++			r->tail++;
++			dev_kfree_skb_any(skb);
++			n++;
++		}
++		wmb();
++		a = txr_addr(cl, r, r->head);
++		writel(a, cl->pdn + CLDMA_UL_START(r->q));
++		writel(a, cl->ao + CLDMA_UL_START_BK(r->q));
++		r->started = false;
 +	}
-+	wmb();
-+	a = cl->tgpd_dma + (cl->tx_head % CLDMA_TX_GPDS) * sizeof(*cl->tgpd);
-+	writel(a, cl->pdn + CLDMA_UL_START(0));
-+	writel(a, cl->ao + CLDMA_UL_START_BK(0));
-+	cl->tx_started = false;
 +	writel(readl(cl->pdn + CLDMA_IP_BUSY), cl->pdn + CLDMA_IP_BUSY);
 +	cl->tx_flushes++;
 +	ccmni_wake_all(cl);
@@ -2365,25 +2459,37 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +{
 +	struct cldma *cl = container_of(to_delayed_work(work), struct cldma, tx_watch);
 +	struct titan_md *md = container_of(cl, struct titan_md, cl);
-+	u32 flight = cl->tx_head - cl->tx_tail;
++	struct cldma_txr *r0 = &cl->txr[0], *r3 = &cl->txr[1];
++	u32 flight = 0, busy = 0;
++	bool moved = false;
++	int k;
 +
 +	/* not running, or the PDN half reset by a deep sleep and not yet set up again */
 +	if (!cl->running || !readl(cl->pdn + CLDMA_UL_START(0)))
 +		return;
-+	if (!flight || cl->tx_tail != cl->tx_watch_tail) {
-+		cl->tx_watch_tail = cl->tx_tail;
++	/* stalled: some ring has descriptors in flight and none finished on any ring */
++	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
++		struct cldma_txr *r = &cl->txr[k];
++
++		flight += r->head - r->tail;
++		if (r->head != r->tail)
++			busy |= BIT(r->q);
++		moved |= r->tail != r->watch_tail;
++		r->watch_tail = r->tail;
++	}
++	if (!flight || moved) {
 +		cl->tx_watch_ticks = 0;
 +		if (!flight)
 +			return;		/* the next transmit starts the watch again */
 +	} else if (++cl->tx_watch_ticks == CLDMA_TX_STALL_S / CLDMA_TX_WATCH_S) {
 +		cl->tx_stalls++;
-+		dev_warn(md->dev, "CLDMA uplink stalled: %u in flight, status %08x, current %08x, start %08x, busy %x, L2TISAR0 %08x; resuming\n",
-+			 flight, readl(cl->pdn + CLDMA_UL_STATUS),
-+			 readl(cl->pdn + CLDMA_UL_CURRENT(0)),
-+			 readl(cl->pdn + CLDMA_UL_START(0)),
++		dev_warn(md->dev, "CLDMA uplink stalled: %u+%u in flight (queues 0, 3), status %08x, current %08x/%08x, start %08x/%08x, busy %x, L2TISAR0 %08x; resuming\n",
++			 r0->head - r0->tail, r3->head - r3->tail, readl(cl->pdn + CLDMA_UL_STATUS),
++			 readl(cl->pdn + CLDMA_UL_CURRENT(0)), readl(cl->pdn + CLDMA_UL_CURRENT(3)),
++			 readl(cl->pdn + CLDMA_UL_START(0)), readl(cl->pdn + CLDMA_UL_START(3)),
 +			 readl(cl->pdn + CLDMA_IP_BUSY),
 +			 readl(cl->pdn + CLDMA_L2TISAR0));
-+		writel(1, cl->pdn + CLDMA_UL_RESUME_CMD);
++		writel(busy, cl->pdn + CLDMA_UL_RESUME_CMD);
 +		napi_schedule(&cl->napi);
 +	} else if (cl->tx_watch_ticks == 2 * CLDMA_TX_STALL_S / CLDMA_TX_WATCH_S) {
 +		if (tx_flush) {
@@ -2400,9 +2506,10 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +	struct ccmni *n = netdev_priv(dev);
 +	struct titan_md *md = n->md;
 +	struct cldma *cl = &md->cl;
++	struct cldma_txr *r;
 +	unsigned long flags;
 +	dma_addr_t dma;
-+	u32 i;
++	u32 i, slot;
 +
 +	if (skb_linearize(skb) || skb->len > CLDMA_RX_BUF)
 +		goto drop;
@@ -2415,30 +2522,33 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +		dma_unmap_single(md->dev, dma, skb->len, DMA_TO_DEVICE);
 +		goto drop;
 +	}
-+	if (cl->tx_head - cl->tx_tail >= CLDMA_TX_GPDS) {
++	r = cldma_txr(cl, n->txq);
++	if (r->head - r->tail >= r->n) {
 +		netif_stop_queue(dev);
 +		spin_unlock_irqrestore(&cl->tx_lock, flags);
 +		dma_unmap_single(md->dev, dma, skb->len, DMA_TO_DEVICE);
 +		return NETDEV_TX_BUSY;
 +	}
-+	i = cl->tx_head++ % CLDMA_TX_GPDS;
-+	cl->tx_skb[i] = skb;
-+	cl->tx_dma[i] = dma;
-+	cl->tgpd[i].data = lower_32_bits(dma);
-+	cl->tgpd[i].len = skb->len;
-+	cl->tgpd[i].netif = n->id;
-+	cl->tgpd[i].debug = 1;
++	i = r->head % r->n;
++	slot = txr_slot(r, r->head++);
++	r->skb[i] = skb;
++	r->dma[i] = dma;
++	cl->tgpd[slot].data = lower_32_bits(dma);
++	cl->tgpd[slot].len = skb->len;
++	cl->tgpd[slot].netif = n->id;
++	cl->tgpd[slot].debug = 1;
 +	dma_wmb();
-+	WRITE_ONCE(cl->tgpd[i].flags, CLDMA_GPD_IOC | CLDMA_GPD_HWO);
++	WRITE_ONCE(cl->tgpd[slot].flags, CLDMA_GPD_IOC | CLDMA_GPD_HWO);
 +	wmb();
-+	if (cl->tx_started) {
-+		writel(1, cl->pdn + CLDMA_UL_RESUME_CMD);
++	/* only this queue's bit (the vendor's 1 << qno) */
++	if (r->started) {
++		writel(BIT(r->q), cl->pdn + CLDMA_UL_RESUME_CMD);
 +	} else {
-+		writel(CLDMA_ALL_QUEUES, cl->pdn + CLDMA_UL_START_CMD);
-+		cl->tx_started = true;
++		writel(BIT(r->q), cl->pdn + CLDMA_UL_START_CMD);
++		r->started = true;
 +	}
 +	readl(cl->pdn + CLDMA_UL_RESUME_CMD);
-+	if (cl->tx_head - cl->tx_tail >= CLDMA_TX_GPDS)
++	if (r->head - r->tail >= r->n)
 +		netif_stop_queue(dev);
 +	spin_unlock_irqrestore(&cl->tx_lock, flags);
 +	schedule_delayed_work(&cl->tx_watch, CLDMA_TX_WATCH_S * HZ);
@@ -2515,9 +2625,10 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +	struct titan_md *md = dev_get_drvdata(m->private);
 +	struct cldma *cl = &md->cl;
 +
-+	seq_printf(m, "SO_CFG %08x SO_STATUS %08x, rx %u, tx %u, tx in flight %u\n",
++	seq_printf(m, "SO_CFG %08x SO_STATUS %08x, rx %u, tx %u, tx in flight %u; queue 3: tx %u, in flight %u\n",
 +		   readl(cl->ao + CLDMA_SO_CFG), readl(cl->ao + CLDMA_SO_STATUS),
-+		   cl->rx_next, cl->tx_head, cl->tx_head - cl->tx_tail);
++		   cl->rx_next, cl->txr[0].head, cl->txr[0].head - cl->txr[0].tail,
++		   cl->txr[1].head, cl->txr[1].head - cl->txr[1].tail);
 +	seq_printf(m, "uplink stalls %u, flushed %u\n", cl->tx_stalls, cl->tx_flushes);
 +	return 0;
 +}
@@ -2546,7 +2657,7 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +{
 +	struct cldma *cl = &md->cl;
 +	struct platform_device *pdev = to_platform_device(md->dev);
-+	u32 i, n = CLDMA_TX_GPDS + CLDMA_TXQ - 1;
++	u32 i, k, n = CLDMA_TGPDS;
 +	int ret = 0;
 +
 +	cl->ao = devm_platform_ioremap_resource_byname(pdev, "cldma-ao");
@@ -2571,13 +2682,18 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +				       &cl->rgpd_dma, GFP_KERNEL);
 +	if (!cl->tgpd || !cl->rgpd)
 +		return -ENOMEM;
-+	/* uplink: queue 0's ring, then an empty one each for the others */
-+	for (i = 0; i < CLDMA_TX_GPDS; i++) {
-+		cl->tgpd[i].flags = CLDMA_GPD_IOC;
-+		cl->tgpd[i].next = cl->tgpd_dma +
-+				   ((i + 1) % CLDMA_TX_GPDS) * sizeof(*cl->tgpd);
++	/* uplink: queue 0's ring, queue 3's, then an empty one each for queues 1 and 2 */
++	cl->txr[0] = (struct cldma_txr){ .q = 0, .base = 0, .n = CLDMA_TX_GPDS };
++	cl->txr[1] = (struct cldma_txr){ .q = 3, .base = CLDMA_TX_GPDS, .n = CLDMA_TX3_GPDS };
++	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
++		struct cldma_txr *r = &cl->txr[k];
++
++		for (i = 0; i < r->n; i++) {
++			cl->tgpd[r->base + i].flags = CLDMA_GPD_IOC;
++			cl->tgpd[r->base + i].next = txr_addr(cl, r, i + 1);
++		}
 +	}
-+	for (; i < n; i++) {
++	for (i = CLDMA_TX_GPDS + CLDMA_TX3_GPDS; i < n; i++) {
 +		cl->tgpd[i].flags = CLDMA_GPD_IOC;
 +		cl->tgpd[i].next = cl->tgpd_dma + i * sizeof(*cl->tgpd);
 +	}
@@ -2606,7 +2722,7 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +static void cldma_free(struct titan_md *md)
 +{
 +	struct cldma *cl = &md->cl;
-+	u32 i;
++	u32 i, k;
 +
 +	ccmni_remove(md);
 +	if (cl->napi_dev) {
@@ -2622,13 +2738,16 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +		dev_kfree_skb_any(cl->rx_skb[i]);
 +		cl->rx_skb[i] = NULL;
 +	}
-+	for (i = 0; i < CLDMA_TX_GPDS; i++) {
-+		if (!cl->tx_skb[i])
-+			continue;
-+		dma_unmap_single(md->dev, cl->tx_dma[i], cl->tx_skb[i]->len,
-+				 DMA_TO_DEVICE);
-+		dev_kfree_skb_any(cl->tx_skb[i]);
-+		cl->tx_skb[i] = NULL;
++	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
++		struct cldma_txr *r = &cl->txr[k];
++
++		for (i = 0; i < r->n; i++) {
++			if (!r->skb[i])
++				continue;
++			dma_unmap_single(md->dev, r->dma[i], r->skb[i]->len, DMA_TO_DEVICE);
++			dev_kfree_skb_any(r->skb[i]);
++			r->skb[i] = NULL;
++		}
 +	}
 +}
 +
@@ -2641,20 +2760,28 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +{
 +	struct cldma *cl = &md->cl;
 +	unsigned long flags;
-+	u32 i;
++	u32 i, k;
 +
 +	spin_lock_irqsave(&cl->tx_lock, flags);
-+	for (i = 0; i < CLDMA_TX_GPDS + CLDMA_TXQ - 1; i++) {
-+		if (i < CLDMA_TX_GPDS && cl->tx_skb[i]) {
-+			dma_unmap_single(md->dev, cl->tx_dma[i],
-+					 cl->tx_skb[i]->len, DMA_TO_DEVICE);
-+			dev_kfree_skb_any(cl->tx_skb[i]);
-+			cl->tx_skb[i] = NULL;
++	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
++		struct cldma_txr *r = &cl->txr[k];
++
++		for (i = 0; i < r->n; i++) {
++			if (!r->skb[i])
++				continue;
++			dma_unmap_single(md->dev, r->dma[i], r->skb[i]->len, DMA_TO_DEVICE);
++			dev_kfree_skb_any(r->skb[i]);
++			r->skb[i] = NULL;
 +		}
-+		cl->tgpd[i].flags = CLDMA_GPD_IOC;
++		r->head = r->tail = r->watch_tail = 0;
++		r->started = false;
 +	}
-+	cl->tx_head = cl->tx_tail = 0;
-+	cl->tx_started = false;
++	for (i = 0; i < CLDMA_TGPDS; i++)
++		cl->tgpd[i].flags = CLDMA_GPD_IOC;
++	/* every interface on queue 0 until the new boot's modem asks otherwise */
++	for (i = 0; i < CCMNI_COUNT; i++)
++		if (cl->net[i])
++			((struct ccmni *)netdev_priv(cl->net[i]))->txq = 0;
 +	spin_unlock_irqrestore(&cl->tx_lock, flags);
 +	for (i = 0; i < CLDMA_RX_GPDS; i++)
 +		cldma_rx_give(cl, i);
@@ -2671,8 +2798,7 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +	writel(CLDMA_RX_BUF, cl->ao + CLDMA_DL_MTU);
 +	writel(readl(cl->ao + CLDMA_SO_CFG) | 1, cl->ao + CLDMA_SO_CFG);
 +	for (i = 0; i < CLDMA_TXQ; i++) {
-+		u32 a = cl->tgpd_dma +
-+			(i ? CLDMA_TX_GPDS + i - 1 : 0) * sizeof(*cl->tgpd);
++		dma_addr_t a = cldma_ul_addr(cl, i, false);
 +
 +		writel(a, cl->pdn + CLDMA_UL_START(i));
 +		writel(a, cl->ao + CLDMA_UL_START_BK(i));
@@ -2705,14 +2831,14 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +{
 +	struct cldma *cl = &md->cl;
 +	unsigned long flags;
-+	int i;
++	u32 pending;
++	int i, k;
 +
 +	if (!cl->running || readl(cl->pdn + CLDMA_UL_START(0)))
 +		return;
 +	spin_lock_irqsave(&cl->tx_lock, flags);
 +	for (i = 0; i < CLDMA_TXQ; i++) {
-+		u32 a = cl->tgpd_dma + (i ? CLDMA_TX_GPDS + i - 1 :
-+					cl->tx_tail % CLDMA_TX_GPDS) * sizeof(*cl->tgpd);
++		dma_addr_t a = cldma_ul_addr(cl, i, true);
 +
 +		writel(a, cl->pdn + CLDMA_UL_START(i));
 +		writel(a, cl->ao + CLDMA_UL_START_BK(i));
@@ -2724,13 +2850,20 @@ index 0000000000000000000000000000000000000000..bfb3380290c026134aa8a0f7023dc6a7
 +	writel(~0U, cl->pdn + CLDMA_L3RIMCR0);
 +	writel(~0U, cl->pdn + CLDMA_L3RIMCR1);
 +	writel(CLDMA_ALL_QUEUES, cl->pdn + CLDMA_SO_RESUME_CMD);
-+	cl->tx_started = cl->tx_head != cl->tx_tail;
-+	if (cl->tx_started)
-+		writel(CLDMA_ALL_QUEUES, cl->pdn + CLDMA_UL_START_CMD);
++	pending = 0;
++	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
++		struct cldma_txr *r = &cl->txr[k];
++
++		r->started = r->head != r->tail;
++		if (r->started)
++			pending |= BIT(r->q);
++	}
++	if (pending)
++		writel(pending, cl->pdn + CLDMA_UL_START_CMD);
 +	readl(cl->pdn + CLDMA_UL_RESUME_CMD);
 +	spin_unlock_irqrestore(&cl->tx_lock, flags);
-+	dev_info(md->dev, "CLDMA set up again after deep sleep: %u to send\n",
-+		 cl->tx_head - cl->tx_tail);
++	dev_info(md->dev, "CLDMA set up again after deep sleep: %u+%u to send\n",
++		 cl->txr[0].head - cl->txr[0].tail, cl->txr[1].head - cl->txr[1].tail);
 +}
 +
 +static void cldma_stop(struct titan_md *md)
