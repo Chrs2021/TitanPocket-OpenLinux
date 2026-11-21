@@ -879,13 +879,28 @@ network devices (`ARPHRD_NONE`). The modem's request to move an interface to ano
 (`IPC_RPC_CCCI_LHIF_MAPPING`, 0x400d) gets success from `mdd.py`, and every interface stays on queue 0. The vendor gives IMS
 queue 3; not done here. debugfs `titan-modem/cldma` shows the registers and counters.
 
+**The modem's queue mapping, honoured (2026-11-21).** The request's two words are the
+interface and the modem's queue (`LHIF_HWQ_AP_UL_Q0` 2, `LHIF_HWQ_AP_UL_Q1` 3: `port_rpc.h`), and the vendor
+(`ccci_rpc_remap_queue()`) sends Q0's interfaces on CLDMA queue 0 and Q1's, the IMS queue, on queue 3. The modem asks
+for interface 0 (`ccmni0`, the IMS PDN) on 3 and interface 1 on 2: IMS's packets belong on queue 3, and here they went
+on 0. Now `titan-mdd` passes each request to the driver (`TITAN_MD_LHIF_MAP`, `_IOW('t', 2)`, logged as "interface N
+to the modem's uplink queue Q") and still answers 0, as the vendor does; the driver keeps a second uplink ring for
+queue 3 (64 descriptors, after queue 0's 128), sends each interface on its queue, starts and resumes only that
+queue's bit (the vendor's `1 << qno`; before, the first transmit started all four), sets both up again after a deep
+sleep, and puts every interface back on queue 0 when the modem restarts. debugfs `cldma` shows queue 3's counts. On the phone
+(2026-11-21 14:50, kernel #9, Wi-Fi up so no data PDN): after a modem restart the modem asked for interface 0 on its
+queue 3, `ccmni0` went to CLDMA queue 3, IMS registered in 26 s, and debugfs showed 18 packets sent on queue 3, none
+left in flight. Whether the jam stays away needs days of use (it came twice in 13 hours before).
+
 **The uplink ring can jam (2026-11-14 and 15, open).** Twice in 13 hours queue 0 stopped being served: all 128
 descriptors owned by the hardware, none completing (`tx in flight 128` in debugfs), queue 0 active in `UL_STATUS`, the
 current pointer on the oldest descriptor, `CLDMA_IP_BUSY` 1, no error bit. The second time was within 10 minutes of a
 modem start, with no sleep in between. Data and VoLTE are dead from then on (titan-ims: "no connection"), the interfaces'
 queues stop, and the modem holds `MD1_SRCCLKENA` and `MD1_APSRC_REQ` to the SPM without a break, so the phone's deep sleep
-stops at DRAM self-refresh (power-rails.md). `systemctl restart titan-modem` clears it. Nothing detects
-it yet. The modem had asked for interface 0 on queue 3 and interface 1 on queue 2 both times; whether keeping them on
+stops at DRAM self-refresh (power-rails.md). `systemctl restart titan-modem` clears it. The driver
+watches for it since: descriptors in flight and none finished for 30 s gives a resume command and a "CLDMA uplink
+stalled" line, 30 s more drops what was in flight and restarts the rings (`tx_flush`, on by default; not yet met a
+real jam). The modem had asked for interface 0 on queue 3 and interface 1 on queue 2 both times; whether keeping them on
 queue 0 is the cause is not known.
 
 **The commands (`ltedata.py`), from the RIL (`libmtk-ril.so`, read as reference) and Android's log:**
