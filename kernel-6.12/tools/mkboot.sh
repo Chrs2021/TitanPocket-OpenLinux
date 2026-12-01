@@ -67,6 +67,11 @@ cd "$OUT/repack"
 #   screen on, SODI3 with it off and the phone awake; docs/mainline.md,
 #   "Screen-on idle (SODI, SODI3) and the screen off"); =0 in
 #   EXTRA_CMDLINE switches either off;
+# - QUIET=1 (release images) gives a quiet first stage instead: only the kernel's critical
+#   messages on the screen (quiet loglevel=3), no Tux logo and no console cursor, so the boot
+#   logo and the splash stay clean; systemd also reads quiet (only failures and long waits).
+#   The image's half is build-slim.sh's COMMUNITY=1 (systemd ShowStatus=error, printk 3).
+#   Panics still reach pstore (dmesg-ramoops), but the console record keeps less;
 # - EXTRA_CMDLINE is appended as is (bisecting, e.g. initcall_blacklist=).
 # (dt_idle_states.off=1 would start the device tree's idle states disabled,
 # WFI only, for testing new ones from the shell; cpufreq.default_governor=
@@ -106,7 +111,12 @@ if [ "${DEBIAN:-}" = 1 ]; then
 	*) echo "SLEEP: deep or s2idle" >&2; exit 1 ;;
 	esac
 fi
-sed -i '' "/^cmdline=/s/\$/$flags ignore_loglevel${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}/" header
+if [ "${QUIET:-0}" = 1 ]; then
+	verbosity="quiet loglevel=3 logo.nologo vt.global_cursor_default=0"
+else
+	verbosity="ignore_loglevel"
+fi
+sed -i '' "/^cmdline=/s/\$/$flags $verbosity${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}/" header
 grep '^cmdline=' header
 cp "$OUT/Image.gz" kernel
 # LK reads the header's dtb as an Android DT table (magic 0xd7b7ab1e), as
@@ -120,4 +130,12 @@ open(sys.argv[2], 'wb').write(hdr + ent + fdt)
 PY
 cp "$OUT/ramdisk.cpio" ramdisk.cpio
 "$ROOT/magiskboot" repack "$BASE_IMG" "$OUT/boot-6.12.img"
+# LK needs an AVB footer (tools/mainline/avb-footer.py): our own unsigned one, which an unlocked
+# LK takes (2026-12-01), in place of the stock signed one magiskboot keeps; AVB=stock keeps the stock
+if [ "${AVB:-own}" = stock ]; then
+	python3 "$ROOT/tools/mainline/avb-footer.py" --stock "$OUT/boot-6.12.img"
+else
+	python3 "$ROOT/tools/mainline/avb-footer.py" "$OUT/boot-6.12.img"
+fi
+python3 "$ROOT/tools/mainline/avb-footer.py" --check "$OUT/boot-6.12.img"
 ls -la "$OUT/boot-6.12.img"
