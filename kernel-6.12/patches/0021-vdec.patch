@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topher Campbell <chrs2021@gmail.com>
-Subject: [PATCH 20/23] media: mediatek: add the MT6771 H.264 decoder and encoder
+Subject: [PATCH 21/24] media: mediatek: add the MT6771 H.264 decoder and encoder
 
 titan_vdec drives the MT6771's video decoder, MT8183's decoder block,
 as a V4L2 stateless (request API) H.264 decoder: frame-based, Annex B

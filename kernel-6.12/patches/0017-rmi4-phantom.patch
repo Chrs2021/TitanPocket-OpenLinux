@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topher Campbell <chrs2021@gmail.com>
+Subject: [PATCH 17/24] Input: synaptics-rmi4: re-baseline the controller on phantom touches
+
+Some controllers' baseline goes bad after a while (the Unihertz Titan
+Pocket's keyboard touchpad), and they then report contacts nobody makes,
+parked at the edge of the surface. Only a reset clears them, and a soft
+reset leaves the chip unconfigured, so with syna,phantom-guard on the F12
+node the driver watches for a spot in the edge band that holds a contact
+for three seconds and probes the transport device again, at most six
+times in ten minutes.
+---
+ .../devicetree/bindings/input/syna,rmi4.yaml  |   9 +
+ drivers/input/rmi4/rmi_f12.c                  | 198 +++++++++++++++++-
+ 2 files changed, 206 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/input/syna,rmi4.yaml b/Documentation/devicetree/bindings/input/syna,rmi4.yaml
+index b522c8d3ce0db719ff379f2fefbdca79e73d027c..94cdde068b8891f4d18b8f25f2225114f3d3e62b 100644
+--- a/Documentation/devicetree/bindings/input/syna,rmi4.yaml
++++ b/Documentation/devicetree/bindings/input/syna,rmi4.yaml
+@@ -149,6 +149,15 @@ patternProperties:
+         description: |
+           Sensor type: 1 for touchscreen 2 for touchpad.
+ 
++      syna,phantom-guard:
++        type: boolean
++        description:
++          The controller's baseline can go bad, after which it reports
++          contacts parked at the edge of the surface that nothing makes. With
++          this property the F12 driver watches for them and re-baselines the
++          controller by probing the device again, which resets and
++          configures it.
++
+       syna,disable-report-mask:
+         $ref: /schemas/types.yaml#/definitions/uint32
+         description:
+diff --git a/drivers/input/rmi4/rmi_f12.c b/drivers/input/rmi4/rmi_f12.c
+index 8246fe77114bbd8b795ba35d5a37ede8727fc7cb..fe24858dcb69e0df29297b9774e12258c019cd83 100644
+--- a/drivers/input/rmi4/rmi_f12.c
++++ b/drivers/input/rmi4/rmi_f12.c
+@@ -4,7 +4,12 @@
+  */
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
++#include <linux/jiffies.h>
++#include <linux/of.h>
+ #include <linux/rmi.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
+ #include "rmi_driver.h"
+ #include "rmi_2d_sensor.h"
+ 
+@@ -26,8 +31,50 @@ enum rmi_f12_object_type {
+ #define F12_DATA1_BYTES_PER_OBJ			8
+ #define RMI_F12_QUERY_RESOLUTION		29
+ 
++/*
++ * Phantom touches ("syna,phantom-guard" on the F12 node). Some controllers'
++ * baseline goes bad after a while, and then they report contacts nobody
++ * makes, parked at the edge of the surface: on the Unihertz Titan Pocket's
++ * keyboard touchpad (720 x 360) at (720, 0) for one report in every 2-4, or
++ * a wide one at x 22-30 in most reports, while fingers swiping it stay within
++ * x 101-683, y 120-360. Only a reset clears them: the chip takes a new
++ * baseline. A soft reset alone leaves it unconfigured and silent, so the
++ * transport device is probed again, which resets and configures it.
++ *
++ * A ghost is a spot in the edge band (GHOST_EDGE_X from either side,
++ * GHOST_EDGE_TOP from the top) that holds a contact in at least a quarter of
++ * the reports over GHOST_MS (and GHOST_MIN_REPORTS of them), all within
++ * GHOST_SPOT_MM of where it was first seen; a spot without a contact for
++ * GHOST_FORGET_MS is forgotten. Re-baselining waits until no contact away
++ * from the edges has been seen for GHOST_QUIET_MS, so a finger isn't taken
++ * into the new baseline, and happens at most REBASE_MAX times in
++ * REBASE_WINDOW_MS, at least REBASE_GAP_MS apart.
++ */
++#define GHOST_EDGE_X		60
++#define GHOST_EDGE_TOP		40
++#define GHOST_MS		3000
++#define GHOST_MIN_REPORTS	10
++#define GHOST_FORGET_MS		2000
++#define GHOST_SPOT_MM		4
++#define GHOST_QUIET_MS		1000
++#define REBASE_GAP_MS		30000
++#define REBASE_MAX		6
++#define REBASE_WINDOW_MS	600000
++
++struct f12_ghost {
++	bool enabled;
++	bool watching;		/* a spot in the edge band */
++	int x, y;
++	unsigned long since, last_hit, last_finger;
++	bool finger_seen;
++	unsigned int reports, on_spot;
++	bool held_back;
++	bool scheduled;
++};
++
+ struct f12_data {
+ 	struct rmi_2d_sensor sensor;
++	struct f12_ghost ghost;
+ 	struct rmi_2d_sensor_platform_data sensor_pdata;
+ 	bool has_dribble;
+ 
+@@ -164,6 +211,142 @@ static int rmi_f12_read_sensor_tuning(struct f12_data *f12)
+ 	return 0;
+ }
+ 
++/*
++ * The re-baselines so far: the probe that follows each one makes a new f12_data, so they're
++ * kept here (one touchpad per phone)
++ */
++static DEFINE_SPINLOCK(rmi_f12_rebase_lock);
++static unsigned long rmi_f12_rebase_at[REBASE_MAX];
++static unsigned int rmi_f12_rebase_n;
++
++static bool rmi_f12_rebase_allowed(unsigned long now)
++{
++	unsigned int i, n = 0;
++	bool ok;
++
++	spin_lock(&rmi_f12_rebase_lock);
++	for (i = 0; i < rmi_f12_rebase_n; i++)
++		if (time_before(now, rmi_f12_rebase_at[i] + msecs_to_jiffies(REBASE_WINDOW_MS)))
++			rmi_f12_rebase_at[n++] = rmi_f12_rebase_at[i];
++	rmi_f12_rebase_n = n;
++	ok = n < REBASE_MAX &&
++	     (!n || time_after_eq(now, rmi_f12_rebase_at[n - 1] + msecs_to_jiffies(REBASE_GAP_MS)));
++	if (ok)
++		rmi_f12_rebase_at[rmi_f12_rebase_n++] = now;
++	spin_unlock(&rmi_f12_rebase_lock);
++	return ok;
++}
++
++struct rmi_f12_rebase {
++	struct work_struct work;
++	struct device *dev;
++};
++
++/* probing the transport device again unbinds this function: the work owns itself */
++static void rmi_f12_rebase_work(struct work_struct *work)
++{
++	struct rmi_f12_rebase *r = container_of(work, struct rmi_f12_rebase, work);
++	int error;
++
++	error = device_reprobe(r->dev);
++	if (error)
++		dev_err(r->dev, "re-baseline: probing again failed: %d\n", error);
++	put_device(r->dev);
++	kfree(r);
++}
++
++static bool rmi_f12_ghost_near(const struct rmi_2d_sensor *s, int dx, int dy)
++{
++	int tx = s->x_mm ? s->max_x * GHOST_SPOT_MM / s->x_mm : 40;
++	int ty = s->y_mm ? s->max_y * GHOST_SPOT_MM / s->y_mm : 40;
++
++	/* within the ellipse of GHOST_SPOT_MM, in each axis's own units */
++	return (s64)dx * dx * ty * ty + (s64)dy * dy * tx * tx <= (s64)tx * tx * ty * ty;
++}
++
++/* a report: whether the pad now looks haunted, and quiet enough to re-baseline */
++static bool rmi_f12_ghost_feed(struct f12_data *f12, int objects)
++{
++	struct f12_ghost *g = &f12->ghost;
++	struct rmi_2d_sensor *s = &f12->sensor;
++	unsigned long now = jiffies;
++	bool edge_seen = false, hit = false, haunted, quiet;
++	int i, ex = 0, ey = 0;
++
++	for (i = 0; i < objects; i++) {
++		const struct rmi_2d_sensor_abs_object *obj = &s->objs[i];
++
++		if (obj->type == RMI_2D_OBJECT_NONE)
++			continue;
++		if (obj->x > GHOST_EDGE_X && obj->x < s->max_x - GHOST_EDGE_X &&
++		    obj->y > GHOST_EDGE_TOP) {
++			g->last_finger = now;
++			g->finger_seen = true;
++			continue;
++		}
++		if (g->watching && rmi_f12_ghost_near(s, obj->x - g->x, obj->y - g->y))
++			hit = true;
++		if (!edge_seen) {
++			edge_seen = true;
++			ex = obj->x;
++			ey = obj->y;
++		}
++	}
++
++	g->reports++;
++	if (g->watching && hit) {
++		g->on_spot++;
++		g->last_hit = now;
++	} else if (edge_seen) {
++		/* a contact at the edge somewhere else: watch that spot instead */
++		g->watching = true;
++		g->x = ex;
++		g->y = ey;
++		g->since = g->last_hit = now;
++		g->reports = g->on_spot = 1;
++	}
++	if (!g->watching)
++		return false;
++
++	haunted = time_after_eq(now, g->since + msecs_to_jiffies(GHOST_MS)) &&
++		  g->on_spot >= GHOST_MIN_REPORTS && g->on_spot * 4 >= g->reports;
++	quiet = !g->finger_seen || time_after_eq(now, g->last_finger + msecs_to_jiffies(GHOST_QUIET_MS));
++	/* a spot that faded out: forget it */
++	if (time_after_eq(now, g->last_hit + msecs_to_jiffies(GHOST_FORGET_MS)))
++		g->watching = false;
++	return haunted && quiet;
++}
++
++static void rmi_f12_ghost_check(struct rmi_function *fn, struct f12_data *f12, int objects)
++{
++	struct f12_ghost *g = &f12->ghost;
++	struct device *xdev = fn->rmi_dev->xport->dev;
++	struct rmi_f12_rebase *r;
++	int x = g->x, y = g->y;
++
++	bool held_back = g->held_back;
++
++	if (!g->enabled || g->scheduled || !rmi_f12_ghost_feed(f12, objects))
++		return;
++	/* start over, whatever comes of it */
++	memset(g, 0, sizeof(*g));
++	g->enabled = true;
++	if (!rmi_f12_rebase_allowed(jiffies)) {
++		if (!held_back)
++			dev_warn(&fn->dev, "phantom touch at (%d, %d), but re-baselined too often lately: waiting\n", x, y);
++		g->held_back = true;
++		return;
++	}
++	r = kzalloc(sizeof(*r), GFP_KERNEL);
++	if (!r)
++		return;
++	dev_info(&fn->dev, "phantom touch at (%d, %d): re-baselining (probing %s again)\n", x, y, dev_name(xdev));
++	g->scheduled = true;
++	r->dev = get_device(xdev);
++	INIT_WORK(&r->work, rmi_f12_rebase_work);
++	schedule_work(&r->work);
++}
++
+ static void rmi_f12_process_objects(struct f12_data *f12, u8 *data1, int size)
+ {
+ 	int i;
+@@ -218,6 +401,15 @@ static void rmi_f12_process_objects(struct f12_data *f12, u8 *data1, int size)
+ 		rmi_2d_sensor_abs_report(sensor, &sensor->objs[i], i);
+ }
+ 
++static int rmi_f12_objects(struct f12_data *f12, int size)
++{
++	int objects = f12->data1->num_subpackets;
++
++	if (objects * F12_DATA1_BYTES_PER_OBJ > size)
++		objects = size / F12_DATA1_BYTES_PER_OBJ;
++	return objects;
++}
++
+ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
+ {
+ 	int retval;
+@@ -247,9 +439,11 @@ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
+ 		}
+ 	}
+ 
+-	if (f12->data1)
++	if (f12->data1) {
+ 		rmi_f12_process_objects(f12,
+ 			&sensor->data_pkt[f12->data1_offset], valid_bytes);
++		rmi_f12_ghost_check(fn, f12, rmi_f12_objects(f12, valid_bytes));
++	}
+ 
+ 	input_mt_sync_frame(sensor->input);
+ 
+@@ -386,6 +580,8 @@ static int rmi_f12_probe(struct rmi_function *fn)
+ 	f12->has_dribble = !!(buf & BIT(3));
+ 
+ 	if (fn->dev.of_node) {
++		/* the phantom-touch guard (above) */
++		f12->ghost.enabled = of_property_read_bool(fn->dev.of_node, "syna,phantom-guard");
+ 		ret = rmi_2d_sensor_of_probe(&fn->dev, &f12->sensor_pdata);
+ 		if (ret)
+ 			return ret;

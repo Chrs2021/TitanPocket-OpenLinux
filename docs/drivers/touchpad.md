@@ -84,6 +84,22 @@ PDT on page 0 (read from 0xEE down): F34 (query 0x1c, ctrl 0x08), F01 (query
 0x20, command 0x1b, control 0x0c, data 0x04), F12 (query 0x3d, control 0x12,
 data 0x06; 4 objects of 8 bytes: type, x lo/hi, y lo/hi, z, wx, wy).
 
+### The fix in the driver (2026-12-01)
+
+`syna,phantom-guard` on the F12 node (`drivers/input/rmi4/rmi_f12.c`): the F12
+driver watches its own reports for a ghost and re-baselines the controller by
+probing the transport device again (`device_reprobe` on the I2C client, from a
+work item that owns itself, since the probe replaces the F12 function). A
+ghost is a spot in the edge band (x within 60 of either side, y within 40 of
+the top) that holds a contact in at least a quarter of the reports over 3 s,
+and in at least 10 of them, all within 4 mm of where it was first seen; a spot
+without a contact for 2 s is forgotten. The re-baseline waits until no contact
+away from the edges has been seen for 1 s, and happens at most 6 times in
+10 minutes, at least 30 s apart; each is logged with the ghost's spot
+("phantom touch at (x, y): re-baselining"). These are the rules userspace's
+`titan-padguard` used (its unbind and bind of `rmi4_i2c`), which the driver
+replaces.
+
 ## Manual bring-up / debugging
 
 ```sh
@@ -103,11 +119,8 @@ grep -i rmi /proc/interrupts; cat /proc/bus/input/devices
   the AW9523 key handler when `touchpad_flag` is set).
 - F54 (needs V4L2), F34 firmware update and F55 are not enabled.
 - Pointer feel under a desktop (speed, palm handling) still needs tuning.
-- Phantom touches (above): for now a userspace watchdog rebinds the driver when
-  they appear (a contact parked in the edge band, x within 60 of either side or
-  y < 40, for 3 s; first run: caught one at x 27, y 172 within seconds, and the
-  pad was silent after). In the kernel this belongs in the RMI4 core's reset
-  path, so the driver reconfigures the chip itself.
+- Calibration as the stock driver did it (`agold_touchpad_enable_cali`): phantom
+  touches are cleared by re-baselining instead (below).
 
 ## Desktop use (libinput)
 

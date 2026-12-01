@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topher Campbell <chrs2021@gmail.com>
-Subject: [PATCH 21/23] drm/panfrost: unprepare the GPU clock for system suspend, and in runtime suspend on the MT6771
+Subject: [PATCH 22/24] drm/panfrost: unprepare the GPU clock for system suspend, and in runtime suspend on the MT6771
 
 Panfrost's system suspend disabled the GPU's clock and kept it
 prepared. A MediaTek PLL is switched in prepare and unprepare, so the
