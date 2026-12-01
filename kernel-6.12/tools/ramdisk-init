@@ -24,7 +24,9 @@ mount -t devtmpfs devtmpfs /dev
 mount -t configfs configfs /sys/kernel/config
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 
-log() { echo "init: $*" > /dev/kmsg; }
+# (a kernel log record takes at most about 1 KB: a longer write fails with EINVAL, and the shell
+# printed "write error: Invalid argument" on the screen for the command line's; so it goes in pieces)
+log() { printf '%s\n' "init: $*" | fold -w 900 | while IFS= read -r l; do echo "$l" > /dev/kmsg; done; }
 
 # Restart to LK's fastboot; reboot(2) can block in a reboot notifier, and
 # sysrq b restarts without them
