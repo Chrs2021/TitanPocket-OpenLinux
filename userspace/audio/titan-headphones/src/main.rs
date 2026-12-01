@@ -8,10 +8,12 @@
 //!
 //! - DL2 (hw:0,1, otherwise unused) is routed to the codec's DAC (ADDA DL) and the headphone
 //!   muxes; DL1 keeps only I2S3. Pulled out, DL2's routes and the muxes go off again.
-//! - The sink, "titan-headphones" ("Headphones"), is an ALSA adapter node created through a
-//!   pw-cli this daemon keeps running: it lives as long as that process (pulled out, PipeWire
-//!   restarted). pipewire-pulse can't load ALSA sinks, and a one-shot `pw-cli create-node`
-//!   exits before the node exists.
+//! - The sink, "titan-headphones" ("Headphones"): since 2026-11-27 WirePlumber makes it from
+//!   the card's UCM profile (the Headphones device on DL2, with the jack), and it stays while
+//!   unplugged, so the apps on it are moved back to the speaker here. Without it (WirePlumber's
+//!   ALSA monitor off) it is an ALSA adapter node created through a pw-cli this daemon keeps
+//!   running, as before: it lives as long as that process. pipewire-pulse can't load ALSA
+//!   sinks, and a one-shot `pw-cli create-node` exits before the node exists.
 //! - Plugged in, it becomes PipeWire's default and the apps playing on the speaker move to it,
 //!   as a phone does. Afterwards the Sound app moves apps or the default between the two (and
 //!   Bluetooth) like any outputs. Pulled out, the sink goes; its apps fall back to the speaker.
@@ -56,7 +58,6 @@ const AMP_RANGE_DB: f64 = 42.0; // as titan-powerkey and titan-mixer
 const AMP_STEP_DB: f64 = 0.5;
 // where apps play on the speaker: the limiter's input, or the speaker without it
 const SPEAKER_SINKS: [&str; 2] = ["titan-speaker-limited", "titan-speaker"];
-const PIPEWIRE_RUNTIME: &str = "/run/user/0";
 // the routes: DL1 to the speaker always, DL2 to the headphones while plugged in; DL1 to the
 // codec only in a call (the UCM profile's devices)
 const ROUTES_IN: [(&str, &str); 8] = [
@@ -216,8 +217,9 @@ fn numids(listing: &str, names: &[&str]) -> Vec<u32> {
 }
 
 fn pactl_cmd(args: &[&str]) -> Command {
-    let mut c = Command::new("pactl");
-    c.args(args).env("XDG_RUNTIME_DIR", PIPEWIRE_RUNTIME).stdin(Stdio::null()).stderr(Stdio::null());
+    // PipeWire is the session user's: its commands run as that user
+    let mut c = titan_session::command("pactl");
+    c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
     c
 }
 
@@ -344,8 +346,7 @@ struct Holder {
 
 fn start_sink() -> Option<Holder> {
     // the same settings as the speaker (50-titan-speaker.conf): no mmap, 16 KB out of SRAM
-    let mut child = Command::new("pw-cli")
-        .env("XDG_RUNTIME_DIR", PIPEWIRE_RUNTIME)
+    let mut child = titan_session::command("pw-cli")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -367,6 +368,23 @@ impl Drop for Holder {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// the headphones' sink is there already (WirePlumber's, from the UCM profile)
+fn sink_exists() -> bool {
+    short_sinks(&pactl_out(&["list", "short", "sinks"]).unwrap_or_default()).iter().any(|s| s.1 == SINK)
+}
+
+/// the streams playing on the headphones' sink, by index
+fn headphone_streams(sinks: &[(String, String)], inputs: &str) -> Vec<String> {
+    let Some(id) = sinks.iter().find(|s| s.1 == SINK).map(|s| s.0.clone()) else { return vec![] };
+    inputs
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() > 1 && f[1] == id).then(|| f[0].to_string())
+        })
+        .collect()
 }
 
 fn wait_for_sink() -> Option<Vec<(String, String)>> {
@@ -435,7 +453,10 @@ impl Daemon {
 
     /// The sink up (again); `take_over`: the default, and the speaker's apps moved to it
     fn sink_up(&mut self, take_over: bool) {
-        self.holder = start_sink();
+        // WirePlumber's (UCM) when it is there, else our own
+        if !sink_exists() {
+            self.holder = start_sink();
+        }
         self.sink_set = None;
         let Some(sinks) = wait_for_sink() else {
             log("the headphones' sink didn't appear");
@@ -473,11 +494,20 @@ impl Daemon {
         } else {
             log("pulled out");
             let was_default = pactl_out(&["get-default-sink"]).is_some_and(|s| s.trim() == SINK);
-            self.holder = None; // the sink goes, its apps fall back
+            self.holder = None; // our own sink goes, its apps fall back
             self.routes();
+            let speaker = SPEAKER_SINKS.iter().find(|s| pactl(&["get-sink-volume", s]));
             if was_default {
-                if let Some(s) = SPEAKER_SINKS.iter().find(|s| pactl(&["get-sink-volume", s])) {
+                if let Some(s) = speaker {
                     pactl(&["set-default-sink", s]);
+                }
+            }
+            // WirePlumber's stays while unplugged: its apps move to the speaker, as a phone does
+            if let Some(s) = speaker {
+                let sinks = short_sinks(&pactl_out(&["list", "short", "sinks"]).unwrap_or_default());
+                let inputs = pactl_out(&["list", "short", "sink-inputs"]).unwrap_or_default();
+                for idx in headphone_streams(&sinks, &inputs) {
+                    pactl(&["move-sink-input", &idx, s]);
                 }
             }
         }
@@ -672,6 +702,14 @@ mod tests {
         assert_eq!(speaker_streams(&sinks, "5\t31\t4\n"), vec!["5".to_string()]);
         assert!(sink_command().contains("node.name=titan-headphones") && sink_command().ends_with("}\n"));
         assert!(sink_command().contains("api.alsa.path=\"hw:CARD=titanpocket,DEV=1\""));
+    }
+
+    #[test]
+    fn headphone_stream_list() {
+        let sinks = vec![("41".to_string(), "titan-speaker".to_string()), ("57".to_string(), SINK.to_string())];
+        let inputs = "88\t57\t90\tPipeWire\ts16le 2ch 48000Hz\n89\t41\t91\tPipeWire\ts16le 2ch 48000Hz\n";
+        assert_eq!(headphone_streams(&sinks, inputs), vec!["88".to_string()]);
+        assert!(headphone_streams(&sinks[..1], inputs).is_empty());
     }
 
     #[test]

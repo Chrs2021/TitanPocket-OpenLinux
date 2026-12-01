@@ -130,11 +130,130 @@ the hostless route (device 21, `spk-hold`, AFE FM gain). The command-line
 
 | Piece | Where | Why |
 |---|---|---|
-| Hardware sink | `/etc/pipewire/pipewire.conf.d/50-titan-speaker.conf` | the AFE card has ~40 PCMs and no UCM profile, so WirePlumber's ALSA monitor is off (`/etc/wireplumber/main.lua.d/51-titan.lua`) and the sink is defined by hand. `api.alsa.disable-mmap` avoids the silent mmap path; 16 KB buffer keeps it in DRAM |
+| Hardware nodes | `/etc/wireplumber/main.lua.d/51-titan.lua` and the UCM profile | since 2026-11-27 WirePlumber's ALSA monitor makes them from the card's UCM profile (below, "PipeWire on the UCM profile"): `titan-speaker`, `titan-headphones`, `titan-mic`. `api.alsa.disable-mmap` avoids the silent mmap path; a 16 KB buffer keeps it in DRAM. Until then the speaker sink was defined by hand (`50-titan-speaker.conf`, kept as `.direct`, not loaded) |
 | Limiter | `.../60-titan-limiter.conf` | `swh-plugins` `fast_lookahead_limiter` (LADSPA): input gain 0 dB, ceiling -1 dB, release 0.2 s. Measured: -18 dBFS in -> -18.06 out; 0 and +6 dBFS in -> -1.00 out. Its output link is passive, so an idle system still closes the device |
 | Root user units | `/etc/systemd/user/{pipewire,pipewire-pulse,wireplumber}.*.d/titan-root.conf` | Debian's units skip root (`ConditionUser=!root`); the session runs as root |
 | Amp power | `titan-speakerd` (`titan-speaker.service`) | watches devices 7 (samples) and 21 (FM): while either is open, I2S clock on, **50 ms** to settle, then the amp link (device 30) opened. Without the settle time the FS1860 DSP sometimes stays idle (`0xBD` = `0x0803`, speaker silent); the daemon also checks `0xBD` over I2C and re-enables the amp if needed. Off 2 s after the devices close (PipeWire closes after 5 s of silence) |
 | Chromium | `titan-chromium` | runs as user `browser`; gets ACL access to `/run/user/0/pulse/native` and `PULSE_SERVER` |
+
+### PipeWire on the UCM profile (2026-11-27)
+
+The card's UCM profile (`/usr/share/alsa/ucm2/conf.d/titanpocket`, `Unihertz/titan-pocket/HiFi.conf`)
+existed since 2026-11-03, but PipeWire didn't use it. WirePlumber's ALSA monitor was off, the
+speaker sink was a hand-made node, and `titan-headphones` made the headphones' sink with a pw-cli
+it kept running. Now WirePlumber reads the profile, and `51-titan.lua`'s rules give the nodes the
+names and settings the rest of the system uses:
+
+| PCM | UCM devices (ports) | Node | |
+|---|---|---|---|
+| DL1 (hw:0,0) | Speaker, Earpiece | `titan-speaker` | the limiter plays into it, as before; priority 2000 |
+| DL2 (hw:0,1) | Headphones (`JackControl "Headphones Jack"`) | `titan-headphones` | priority 1500, so not the default while unplugged |
+| UL1 (hw:0,2) | Mic, Mic2, Headset (`JackControl "Headset Mic Jack"`) | `titan-mic` | new: PipeWire apps get the microphones through the profile |
+
+- **The card's settings:** UCM and ACP on (`api.alsa.use-ucm`), the best profile and ports
+  chosen by WirePlumber, and **software volume** (`api.alsa.soft-mixer`): the hardware levels
+  stay `titan-headphones`' (the amp's gain, the codec's headphone gain) and `titan-ims`' (the
+  earpiece in a call).
+- **Every node:** no mmap, 48 kHz S16, 4 x 1024-frame periods.
+- **The nodes are matched three ways:** by the card's id (`api.alsa.card.id`, which WirePlumber
+  copies onto its nodes) and `alsa.device`; by the UCM device string; by the card's name. So a
+  difference in how 0.3.65 names them doesn't leave the speaker without its name, the limiter's
+  target.
+- **The profile's changes:**
+  - Headphones moved to DL2 with DL2's routes, as `titan-headphones` already routed them, so the
+    speaker and the headphones are two sinks that can play different apps.
+  - The Earpiece/Headphones conflict went: they are separate PCMs now.
+  - The jack controls were added.
+  - The `Voice Call` use case left the card's file, so PipeWire doesn't offer it as a profile.
+    `VoiceCall.conf` stays for `titan-call-audio`, which reads it itself, as `titan-ims` reads
+    `HiFi.conf`.
+- **`titan-headphones` uses WirePlumber's headphones sink** when it exists, and starts its own
+  only without it. That sink stays while unplugged, so on a pull it moves the apps playing there
+  to the speaker before setting the default. Its routes, levels and its watch over calls are
+  unchanged.
+- **The old file's first entry** (`hw:0,7`, the Linux 4.14 card's speaker) named the BTCVSD PCM
+  on 6.12, the headset calls' sound. With `nofail` it may have made a second `titan-speaker` node
+  there. It is gone with the file.
+- **Going back:** `titan_ucm = false` in `51-titan.lua`, and `50-titan-speaker.conf.direct`
+  renamed to `.conf` (dropping its `hw:0,7` entry).
+
+**On the phone (2026-11-29): the UCM profile comes up.** The cause of the failure below: a DPCM
+front end with no back end routed refuses its hw_params with EINVAL and nothing in the kernel
+log, and ACP opens each PCM to probe the profiles before it enables any device, while every
+route was in a device's sequence. `aplay` of silence on DL2 failed the same way with the routes
+off and played with `ADDA_DL_CH1/2 DL2_CH1/2` on; UL1 refused as well. Now the HiFi verb's
+EnableSequence sets each PCM's route (DL1 to I2S3, DL2 and UL1 to ADDA). The devices keep theirs,
+because `titan-ims` switches call sound with their sequences (the loudspeaker's off takes DL1
+away from I2S3 for an earpiece call), but the microphones and the headphones no longer drop
+their PCM's route when disabled; a route with no stream open powers nothing. With it,
+`spa-acp-tool -c 0 info` probed all six HiFi profiles (the two with the headset microphone
+unavailable only while nothing is plugged in; pro-audio's hostless PCMs still refuse, which
+doesn't matter), and with `52-titan-direct.conf` and `50-titan-speaker.conf` renamed off
+WirePlumber made `titan-speaker`, `titan-headphones` and `titan-mic` from the profile, profile
+`HiFi (Headphones, Mic, Speaker)`, the limiter linked into `titan-speaker` and still the default.
+Checked silently: a stream of zeros opened the speaker chain, and `titan-mic` delivered samples.
+**The loudspeaker plays under it, and it is the default since 2026-11-29.** The tones first
+judged silent under UCM were a test fault, not UCM: through the hand-made sink they went unheard
+too (one run found DL1 in SETUP 1.2 s into the stream). Played with `pw-play`, the player the
+shell's volume-key sounds use, the key sound and a quiet 440 Hz tone (−22.5 dBFS WAV) were heard
+on the hand-made sink and then, the same pair, under UCM (by ear, 2026-11-29). In both modes DL1
+ran with the same hw_params (read/write, 4 x 1024 frames), the same DAPM widgets had power (DL1,
+I2S3, the FS1860's Playback and SPK), and `alsactl store` gave the same mixer.
+
+One real fault was found and fixed: PipeWire 1.4.2's ACP drove each UCM device's mixer element
+despite `api.alsa.soft-mixer` (the speaker node's volume 1.0 put `Speaker Amp Volume` at 255,
+0.28 at 188), fighting `titan-headphones`, which owns the hardware levels. The profiles (`HiFi.conf`,
+`VoiceCall.conf`) no longer name a `PlaybackMixerElem` or `CaptureMixerElem`; afterwards node
+volumes 1.0 and 0.5 left the amp at 189, the speaker node stays at 1.0 (no software cut), and the
+volume keys still click and change the level (by ear). So `52-titan-direct.conf` and
+`50-titan-speaker.conf` are now `.off` and `.direct` (not loaded); renaming them back to `.conf`
+returns to the hand-made sink. Until an image carries the new `HiFi.conf`,
+`titan-until-image.service` on the phone binds it from `/var/lib/titan-ucm/`; the changed
+`VoiceCall.conf` waits for the image (ACP picks HiFi).
+
+The rest checked under UCM the same day:
+- **Microphone:** 3 s from `titan-mic` (`pw-record`) ran UL1 and gave room noise at about
+  −36 dBFS RMS (peak −15 dBFS); UL1 closed again a few seconds after, free for calls.
+- **Headphones:** plugged in, `titan-headphones` made the `titan-headphones` node (profile
+  `HiFi: Headphones: sink`) the default, routed DL2 to ADDA and the HP muxes, and a quiet tone
+  played on DL2 was heard in the headphones only (by ear). Pulled out, the limiter was the
+  default again within a second, the headphone routes off and the amp back at the speaker level.
+  `Headphone Volume` reads −13 while the headphones are idle: the codec driver parks the gain
+  at −40 dB (register 31) and the inverted generic getter reports 18 − 31; writes read back right.
+- **A call** (VoLTE, earpiece, about two minutes): `titan-ims` took DL1 from I2S3 to ADDA with
+  `RCV Mux` on Voice Playback and opened DL1 and UL1 itself (PipeWire's nodes were suspended);
+  both directions heard, the volume keys stepped the earpiece (to its −10 dB floor), and at the
+  end I2S3 was back, ADDA and `RCV Mux` off, the limiter the default.
+
+**On the phone (2026-11-28, Debian 13, WirePlumber 0.5): the UCM profile doesn't come up, so the
+hand-made sink is back.** First the image lacked `alsa-ucm-conf` (no `ucm.conf`: the generic
+`output:stereo-fallback` profile, the loudspeaker only). With it, ACP finds the HiFi verb and
+builds its profiles, but opening the headphones' PCM (DL2, `hw:titanpocket,1`) with its probe's
+own settings fails (`SNDRV_PCM_IOCTL_PREPARE`: EINVAL; our node rules apply only to the nodes
+made afterwards), and every profile includes the headphones, so ACP offers only "off" and "pro
+audio" (`spa-acp-tool -c 0 -vvv info` shows it). Until DL2 opens with ACP's settings, or the UCM
+file keeps the headphones out of the speaker's profiles, `50-titan-speaker.conf` is loaded again
+(its `hw:0,7` entry dropped) and `wireplumber.conf.d/52-titan-direct.conf` switches the ALSA
+monitor off, as before 2026-11-27: the loudspeaker through the limiter, no microphone source in
+PipeWire (calls use the PCMs directly). Also fixed: the 0.5 rules matched paths with `~*...`,
+which 0.5 reads as a regular expression (invalid); now `~.*titanpocket,N$`.
+- **Linux 4.14:** the image no longer defines its speaker sink.
+
+**Checked offline only:**
+- WirePlumber 0.4 and PipeWire 0.3.65 (Debian's) loaded the config in the build tree with no
+  error;
+- the property names the rules use are in the ALSA plugin (`api.alsa.card.id`, `alsa.device`,
+  `api.alsa.path`, `api.alsa.soft-mixer`, `JackControl`);
+- WirePlumber applies the rules after naming a node, so the names given win;
+- `titan-headphones`' new stream handling has a unit test.
+
+The build tree has no sound card, so the profile itself, the jack switching and playback haven't
+run. **On the phone, check:**
+- `wpctl status` shows `titan-speaker`, `titan-headphones` and `titan-mic`, and the default sink is
+  the limiter;
+- a sound plays on the speaker;
+- plugging headphones in moves it there, and pulling them out moves it back;
+- a call's earpiece and speaker routes still switch.
 
 ### Volume
 
@@ -173,7 +292,7 @@ Two traps this closes:
   re-applies the level right after it opens the amp link. (A kernel-side fix
   would be to cache the volume in the driver and restore it after init.)
 - **A stale volume-key grab.** the remote-control app takes the volume keys (for a
-  TV's volume) while it's focused, through `/run/titan-volume-keys.grab`. If
+  TV's volume) while it's focused, through `/run/titan/volume-keys.grab`. If
   it was killed (desktop restart, crash), the file stayed and the keys were
   dead until reboot. The file now holds the Remote's PID, and
   `titan-powerkey` drops a grab whose process is gone.
@@ -389,7 +508,7 @@ at 8 and 32 kHz. What the modem needs for real voice is in
 | Headset mic | AIN1 | not yet tested (needs a headset) |
 | Headphones | DL1 -> ADDA -> `HPL/HPR Mux` Audio Playback, `Headphone Volume` | works: a 3-pole plug detected as headphones; 440 Hz left and 660 Hz right tones (-22.5 dBFS at -6 dB) heard each in its own ear |
 | FM | CONNSYS I2S -> UL2 | works |
-| BT SCO | BTCVSD | works (earlier) |
+| BT SCO | BTCVSD | bound; the PCM carries the air codec's bytes (CVSD or mSBC), so headset calls run the codec on the CPU: built 2026-11-27, no headset tried |
 | Modem voice | PCM 2 <-> ADDA / I2S3 | links and routes in; see "Modem voice" |
 
 **UCM.** `alsa-ucm-conf` is installed and the card has a profile of its own
@@ -399,9 +518,10 @@ the Debian overlay): verb `HiFi` with Speaker, Earpiece, Headphones, Mic
 PCM 2 routes (Earpiece, Speaker, Headphones, Mic: main + back for the
 modem's noise reduction, Headset). Checked with `alsaucm`: enabling and
 disabling Earpiece and Mic sets and clears their controls, and a capture
-works with Mic on. PipeWire does not use it yet (its ALSA monitor is off
-and the speaker sink is hand-made, see above); the udev rule still turns
-the speaker routes on.
+works with Mic on. Since 2026-11-27 PipeWire builds its nodes from it (see
+"PipeWire on the UCM profile"); the `Voice Call` verb then left the card's
+file (`VoiceCall.conf` stays for `titan-call-audio`), and the headphones moved
+to DL2. The udev rule still turns the speaker routes on at boot.
 
 **Jack detection** (kernel #99): a driver of our own,
 `sound/soc/codecs/mt6358-accdet.c`, after the vendor's MT6358 ACCDET
@@ -470,5 +590,7 @@ effect at once (checked: -6 dB read back during a silent stream).
   read/write access; fixing the driver's mmap is still open.
 - Volume scale of `Speaker Amp Volume` (0.5 dB/step) is inferred, not verified.
 - Only 44.1/48 kHz preset values are replayed; 16/32 kHz need preset index 1.
-- UCM profile in place but not used by PipeWire yet.
+- PipeWire on the UCM profile: the default since 2026-11-29; speaker, headphones, microphone
+  and an earpiece call checked under it on the phone. Bluetooth calls under it not tried.
+- `Headphone Volume` reads out of range (−13) while the headphones are idle (mt6358 driver).
 - Speaker protection coefficients are this unit's (see the FS1860 doc).

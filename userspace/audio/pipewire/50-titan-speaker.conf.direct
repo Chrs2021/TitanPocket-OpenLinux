@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The loudspeaker as a PipeWire sink (docs/audio.md), defined by hand, for when WirePlumber's ALSA
+# monitor is off (wireplumber.conf.d/52-titan-direct.conf on WirePlumber 0.5, titan_ucm = false
+# in main.lua.d/51-titan.lua on 0.4). Not loaded (.direct): since 2026-11-29 the UCM profile's
+# nodes (51-titan.conf) are the default (docs/audio.md, "PipeWire on the UCM profile").
+#
+# - Linux 6.12: device 0 (DL1) of the titanpocket card, routed to I2S3 (the amp) by
+#   /etc/udev/rules.d/91-titan-audio.rules. (The 4.14 card's entry, hw:0,7, is gone: on 6.12
+#   that is the BTCVSD PCM, headset calls' sound.)
+# - mmap access plays silence on this driver: read/write only.
+# - 48 kHz only (I2S clock rate); 4 x 1024-frame periods = 16 KB, above the
+#   8 KB that would put the buffer in the AFE's on-chip SRAM (garbled).
+# - The amp is powered by ASoC's DAPM while the device is open; PipeWire closes it after a few
+#   seconds of silence.
+context.objects = [
+    {   factory = adapter
+        flags   = [ nofail ]
+        args = {
+            factory.name          = api.alsa.pcm.sink
+            node.name             = "titan-speaker"
+            node.description      = "Loudspeaker (direct)"
+            media.class           = "Audio/Sink"
+            api.alsa.path         = "hw:CARD=titanpocket,DEV=0"
+            api.alsa.disable-mmap = true
+            api.alsa.period-size  = 1024
+            api.alsa.period-num   = 4
+            audio.format          = "S16LE"
+            audio.rate            = 48000
+            audio.channels        = 2
+            audio.position        = [ FL FR ]
+            priority.driver       = 2000
+            priority.session      = 2000
+        }
+    }
+]

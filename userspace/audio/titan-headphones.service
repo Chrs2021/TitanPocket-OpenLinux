@@ -6,6 +6,8 @@ Description=Wired headphones: sound to the jack while plugged in (titan-headphon
 After=sound.target
 
 [Service]
+# shared state (/var/lib/titan-*): writable by the titan group too (docs/desktop.md, "The session user")
+UMask=0002
 ExecStart=/usr/local/sbin/titan-headphones
 Restart=always
 RestartSec=5
