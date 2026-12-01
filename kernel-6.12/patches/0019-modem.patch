@@ -14,8 +14,8 @@ stalled, flushed.
  drivers/net/wwan/Kconfig              |   17 +
  drivers/net/wwan/Makefile             |    1 +
  drivers/net/wwan/mt6771/Makefile      |    2 +
- drivers/net/wwan/mt6771/titan_modem.c | 3455 +++++++++++++++++++++++++
- 4 files changed, 3475 insertions(+)
+ drivers/net/wwan/mt6771/titan_modem.c | 3531 +++++++++++++++++++++++++
+ 4 files changed, 3551 insertions(+)
 
 diff --git a/drivers/net/wwan/Kconfig b/drivers/net/wwan/Kconfig
 index 410b0245114e892808f1a445e34f954376e5d2ae..e718ce454cde5d17f54ef242e216dad27b54fcf1 100644
@@ -64,10 +64,10 @@ index 0000000000000000000000000000000000000000..b87597741f71a6f66c8690096673e8a3
 +obj-$(CONFIG_MTK_MT6771_MODEM) += titan_modem.o
 diff --git a/drivers/net/wwan/mt6771/titan_modem.c b/drivers/net/wwan/mt6771/titan_modem.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8ef95d539d
+index 0000000000000000000000000000000000000000..e2a35fd794a90085c12bc908d6c2c55642d0555e
 --- /dev/null
 +++ b/drivers/net/wwan/mt6771/titan_modem.c
-@@ -0,0 +1,3455 @@
+@@ -0,0 +1,3531 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MT6771 modem (MD1): power it on, start the image LK left in memory, do
@@ -123,6 +123,8 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +#include <linux/miscdevice.h>
 +#include <linux/mm.h>
 +#include <linux/module.h>
++
++int mt6771_scp_ccci_shm_init(phys_addr_t base);
 +#include <linux/mutex.h>
 +#include <linux/netdevice.h>
 +#include <linux/of.h>
@@ -175,6 +177,7 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +/* CCCI channels (ccci_core.h) */
 +#define CCCI_CONTROL_RX		0
 +#define CCCI_CONTROL_TX		1
++#define CCCI_SYSTEM_RX		2
 +#define CCCI_SYSTEM_TX		3
 +#define CCCI_PCM_TX		5
 +#define CCCI_UART1_TX		8
@@ -205,6 +208,9 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 + * without it the modem never learns the AP has suspended and stays in a
 + * higher-power idle. 1 << 0 entering suspend, 1 << 1 resumed. */
 +#define CCMSG_LOWPWR_APSTS_NOTIFY	0x128
++/* the modem's channel to the SCP (mtk_ccci_common.h; eccci fsm/ccci_fsm_scp.c) */
++#define CCISM_SHM_INIT		0x119
++#define CCISM_SHM_INIT_ACK	0x11a
 +#define LOWPWR_AP_SUSPEND	(1 << 0)
 +#define LOWPWR_AP_RESUME	(1 << 1)
 +
@@ -575,6 +581,7 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +	u32 head, tail;		/* free-running */
 +	bool started;
 +	u32 watch_tail;
++	unsigned int watch_ticks;	/* looks with this ring stuck */
 +};
 +
 +struct cldma {
@@ -588,7 +595,7 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +	struct cldma_txr txr[2];
 +	/* the uplink watch: no descriptor finished for this long with some in flight */
 +	struct delayed_work tx_watch;
-+	unsigned int tx_watch_ticks, tx_stalls, tx_flushes;
++	unsigned int tx_stalls, tx_flushes;
 +	spinlock_t tx_lock;
 +	bool running;
 +
@@ -672,6 +679,8 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +
 +	/* the AT channels as WWAN ports, from TITAN_MD_AT_PORT */
 +	struct work_struct at_work;
++	struct work_struct ccism_work;	/* CCISM_SHM_INIT, then the SCP */
++	bool ccism_acked;
 +	struct at_chan at[AT_CHANS];
 +	enum at_state at_state;
 +	u8 mux_rx[MUX_RX_SIZE];
@@ -1463,6 +1472,58 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +			 status == LOWPWR_AP_SUSPEND ? "suspend" : "resume");
 +}
 +
++/*
++ * The modem's channel to the SCP (CCISM): MediaTek's driver, with
++ * FEATURE_SCP_CCCI_SUPPORT on for MT6771, sends CCISM_SHM_INIT once the modem
++ * is ready; the modem answers CCISM_SHM_INIT_ACK, and the AP clears the
++ * CCISM_SCP region (its address and size went to the modem in the runtime
++ * data, CCISM_SHARE_MEMORY) and gives the SCP its address. Until 2026-11-24
++ * this driver did neither: tried because the idle modem asks for the 26 MHz
++ * clock a quarter of the time or more (docs/sleep-floor.md). One work does
++ * both steps: before the ack it sends the request, after it the hand-over.
++ */
++static void ccism_work(struct work_struct *work)
++{
++	struct titan_md *md = container_of(work, struct titan_md, ccism_work);
++	int (*give)(phys_addr_t base);
++	struct ccci_header h = {};
++	phys_addr_t base;
++	int ret;
++
++	if (READ_ONCE(md->state) != MD_READY)
++		return;
++	if (!READ_ONCE(md->ccism_acked)) {
++		if (!cldma)
++			return;
++		h.data[0] = CCCI_MAGIC_NUM;
++		h.data[1] = CCISM_SHM_INIT;
++		h.channel = CCCI_SYSTEM_TX;
++		ret = md_send(md, &h, sizeof(h));
++		dev_info(md->dev, "modem channel to the SCP: CCISM_SHM_INIT sent: %d\n", ret);
++		return;
++	}
++	memset_io(md->smem + SMEM_CCISM_SCP, 0, SMEM_CCISM_SCP_SIZE);
++	base = md->smem_base + SMEM_CCISM_SCP;
++	give = symbol_get(mt6771_scp_ccci_shm_init);
++	if (!give) {
++		dev_warn(md->dev, "modem channel to the SCP: no SCP driver\n");
++		return;
++	}
++	ret = give(base);
++	symbol_put(mt6771_scp_ccci_shm_init);
++	dev_info(md->dev, "modem channel to the SCP: address given: %d\n", ret);
++}
++
++static void system_rx(struct titan_md *md, struct ccci_header *h)
++{
++	if (h->data[1] == CCISM_SHM_INIT_ACK) {
++		WRITE_ONCE(md->ccism_acked, true);
++		schedule_work(&md->ccism_work);
++		return;
++	}
++	dev_info(md->dev, "system message %#x, %#x\n", h->data[1], h->reserved);
++}
++
 +/* a control message to the modem: the magic, the message, its check id */
 +static int control_send(struct titan_md *md, u32 msg, u32 id)
 +{
@@ -1517,6 +1578,8 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +			md->ready = true;
 +			WRITE_ONCE(md->state, MD_READY);
 +			dev_info(md->dev, "HS2: modem ready\n");
++			WRITE_ONCE(md->ccism_acked, false);
++			schedule_work(&md->ccism_work);
 +			if (md->vcore_held) {
 +				md->vcore_held = false;
 +				mt6771_spm_vcore_md_hold(false);
@@ -1916,6 +1979,8 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +				md->rx_ch[h->channel]++;
 +			if (h->channel == CCCI_CONTROL_RX)
 +				control_rx(md, h, n);
++			if (h->channel == CCCI_SYSTEM_RX)
++				system_rx(md, h);
 +			if (h->channel == CCCI_UART2_RX &&
 +			    READ_ONCE(md->at_state) != AT_DAEMON) {
 +				skb_pull(skb, sizeof(*h));
@@ -2459,44 +2524,52 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +{
 +	struct cldma *cl = container_of(to_delayed_work(work), struct cldma, tx_watch);
 +	struct titan_md *md = container_of(cl, struct titan_md, cl);
-+	struct cldma_txr *r0 = &cl->txr[0], *r3 = &cl->txr[1];
++	struct cldma_txr *r0 = &cl->txr[0], *r3 = &cl->txr[1], *stuck = NULL;
 +	u32 flight = 0, busy = 0;
-+	bool moved = false;
 +	int k;
 +
 +	/* not running, or the PDN half reset by a deep sleep and not yet set up again */
 +	if (!cl->running || !readl(cl->pdn + CLDMA_UL_START(0)))
 +		return;
-+	/* stalled: some ring has descriptors in flight and none finished on any ring */
++	/*
++	 * stalled: a ring with descriptors in flight and none of them finished since the last
++	 * look. Each ring on its own: IMS packets finishing on queue 3 hid a stuck queue 0 when
++	 * this looked at the rings together (2026-11-24: mobile data dead for over an hour, 128
++	 * descriptors in flight, while calls and SMS went on).
++	 */
 +	for (k = 0; k < ARRAY_SIZE(cl->txr); k++) {
 +		struct cldma_txr *r = &cl->txr[k];
++		u32 fl = r->head - r->tail;
 +
-+		flight += r->head - r->tail;
-+		if (r->head != r->tail)
++		flight += fl;
++		if (fl && r->tail == r->watch_tail) {
++			r->watch_ticks++;
 +			busy |= BIT(r->q);
-+		moved |= r->tail != r->watch_tail;
++			if (!stuck || r->watch_ticks > stuck->watch_ticks)
++				stuck = r;
++		} else {
++			r->watch_ticks = 0;
++		}
 +		r->watch_tail = r->tail;
 +	}
-+	if (!flight || moved) {
-+		cl->tx_watch_ticks = 0;
-+		if (!flight)
-+			return;		/* the next transmit starts the watch again */
-+	} else if (++cl->tx_watch_ticks == CLDMA_TX_STALL_S / CLDMA_TX_WATCH_S) {
++	if (!flight)
++		return;		/* the next transmit starts the watch again */
++	if (stuck && stuck->watch_ticks == CLDMA_TX_STALL_S / CLDMA_TX_WATCH_S) {
 +		cl->tx_stalls++;
-+		dev_warn(md->dev, "CLDMA uplink stalled: %u+%u in flight (queues 0, 3), status %08x, current %08x/%08x, start %08x/%08x, busy %x, L2TISAR0 %08x; resuming\n",
-+			 r0->head - r0->tail, r3->head - r3->tail, readl(cl->pdn + CLDMA_UL_STATUS),
++		dev_warn(md->dev, "CLDMA uplink stalled: %u+%u in flight (queues 0, 3), queue %u stuck, status %08x, current %08x/%08x, start %08x/%08x, busy %x, L2TISAR0 %08x; resuming\n",
++			 r0->head - r0->tail, r3->head - r3->tail, stuck->q,
++			 readl(cl->pdn + CLDMA_UL_STATUS),
 +			 readl(cl->pdn + CLDMA_UL_CURRENT(0)), readl(cl->pdn + CLDMA_UL_CURRENT(3)),
 +			 readl(cl->pdn + CLDMA_UL_START(0)), readl(cl->pdn + CLDMA_UL_START(3)),
 +			 readl(cl->pdn + CLDMA_IP_BUSY),
 +			 readl(cl->pdn + CLDMA_L2TISAR0));
 +		writel(busy, cl->pdn + CLDMA_UL_RESUME_CMD);
 +		napi_schedule(&cl->napi);
-+	} else if (cl->tx_watch_ticks == 2 * CLDMA_TX_STALL_S / CLDMA_TX_WATCH_S) {
-+		if (tx_flush) {
-+			cl->tx_watch_ticks = 0;
-+			cldma_tx_flush(md);
-+			return;
-+		}
++	} else if (stuck && stuck->watch_ticks >= 2 * CLDMA_TX_STALL_S / CLDMA_TX_WATCH_S && tx_flush) {
++		for (k = 0; k < ARRAY_SIZE(cl->txr); k++)
++			cl->txr[k].watch_ticks = 0;
++		cldma_tx_flush(md);
++		return;
 +	}
 +	schedule_delayed_work(&cl->tx_watch, CLDMA_TX_WATCH_S * HZ);
 +}
@@ -2774,6 +2847,7 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +			r->skb[i] = NULL;
 +		}
 +		r->head = r->tail = r->watch_tail = 0;
++		r->watch_ticks = 0;
 +		r->started = false;
 +	}
 +	for (i = 0; i < CLDMA_TGPDS; i++)
@@ -3255,6 +3329,7 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +	cancel_delayed_work_sync(&md->watch);
 +	cancel_work_sync(&md->rx_work);
 +	cancel_work_sync(&md->at_work);
++	cancel_work_sync(&md->ccism_work);
 +	/* a boot that never reached the second handshake */
 +	if (md->vcore_held) {
 +		md->vcore_held = false;
@@ -3342,6 +3417,7 @@ index 0000000000000000000000000000000000000000..c3c0c9dd7f6bed586028f06d6dccff8e
 +	INIT_WORK(&md->rx_work, rx_work);
 +	INIT_WORK(&md->at_work, at_work);
 +	INIT_WORK(&md->ee_work, ee_work);
++	INIT_WORK(&md->ccism_work, ccism_work);
 +	init_completion(&md->mux_done);
 +	init_completion(&md->ee_rec_ok);
 +	init_completion(&md->ee_pass);

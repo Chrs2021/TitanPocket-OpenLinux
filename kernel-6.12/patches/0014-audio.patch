@@ -17,8 +17,8 @@ Titan Pocket's DT yet.
 ---
  sound/soc/codecs/Kconfig                      |  15 +
  sound/soc/codecs/Makefile                     |   4 +
- sound/soc/codecs/fs1860.c                     | 519 ++++++++++++++++++
- sound/soc/codecs/mt6358-accdet.c              | 323 +++++++++++
+ sound/soc/codecs/fs1860.c                     | 602 ++++++++++++++++++
+ sound/soc/codecs/mt6358-accdet.c              | 323 ++++++++++
  sound/soc/codecs/mt6358-accdet.h              |  11 +
  sound/soc/codecs/mt6358.c                     |   8 +
  sound/soc/mediatek/Kconfig                    |  12 +
@@ -26,15 +26,15 @@ Titan Pocket's DT yet.
  .../mediatek/common/mtk-afe-platform-driver.c |  43 +-
  sound/soc/mediatek/common/mtk-base-afe.h      |   7 +
  sound/soc/mediatek/mt8183/Makefile            |   2 +
- .../soc/mediatek/mt8183/mt6771-titanpocket.c  | 320 +++++++++++
+ .../soc/mediatek/mt8183/mt6771-titanpocket.c  | 320 ++++++++++
  sound/soc/mediatek/mt8183/mt8183-afe-common.h |   4 +
- sound/soc/mediatek/mt8183/mt8183-afe-pcm.c    |  67 +++
+ sound/soc/mediatek/mt8183/mt8183-afe-pcm.c    |  67 ++
  sound/soc/mediatek/mt8183/mt8183-dai-adda.c   |   4 +
  .../soc/mediatek/mt8183/mt8183-dai-hostless.c |  29 +
- .../soc/mediatek/mt8183/mt8183-dai-hw-gain.c  | 163 ++++++
- sound/soc/mediatek/mt8183/mt8183-dai-i2s.c    | 103 ++++
+ .../soc/mediatek/mt8183/mt8183-dai-hw-gain.c  | 163 +++++
+ sound/soc/mediatek/mt8183/mt8183-dai-i2s.c    | 103 +++
  .../mediatek/mt8183/mt8183-interconnection.h  |   2 +
- 19 files changed, 1649 insertions(+), 7 deletions(-)
+ 19 files changed, 1732 insertions(+), 7 deletions(-)
 
 diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
 index 399dcf3d1c64b6b7a6b57d2bb2ed4834ecfee292..3bd964f6300cf0593f447f49c73e75e6f17ac4ad 100644
@@ -107,10 +107,10 @@ index 47c621b3a03787da1860ef4c9ef83cc3af7898d8..4d7bee1c0ed7807d6893bf52f3fb82d3
  obj-$(CONFIG_SND_SOC_MT6660)	+= snd-soc-mt6660.o
 diff --git a/sound/soc/codecs/fs1860.c b/sound/soc/codecs/fs1860.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..0084a6dc8cb6bf3a6372531f4cd2c8cf90bbf491
+index 0000000000000000000000000000000000000000..02b150d8ef84ef5912f00b4a5e9d7ec5a437be57
 --- /dev/null
 +++ b/sound/soc/codecs/fs1860.c
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,602 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * FourSemi FS1860 smart speaker amplifier (Unihertz Titan Pocket).
@@ -118,7 +118,9 @@ index 0000000000000000000000000000000000000000..0084a6dc8cb6bf3a6372531f4cd2c8cf
 + * On stock Android this amp is driven entirely from the vendor HAL
 + * (libfs1860.so) through a raw I2C pass-through device. The sequences here
 + * were recovered from that library, and the steady-state configuration was
-+ * captured from the running phone (see fs1860_config below). This is the
++ * captured from the running phone (see fs1860_config below); the speaker
++ * protection coefficients are computed from each amp's own factory
++ * calibration, as the library does (fs1860_calibrate). This is the
 + * 4.14 driver (docs/drivers/fs1860.md) on the current ASoC API: a plain
 + * component, bound by the machine driver's I2S3 back end.
 + *
@@ -185,15 +187,13 @@ index 0000000000000000000000000000000000000000..0084a6dc8cb6bf3a6372531f4cd2c8cf
 +
 +/*
 + * Configuration registers as left by the stock HAL after init (speaker
-+ * idle), read back from this phone. Covers the 44.1/48k preset selection,
-+ * mono channel select, mute/volume and protection thresholds.
-+ * 0x62-0x69 are speaker-protection coefficients the HAL derives from the
-+ * factory R25 calibration in OTP (0xe8); they are specific to this unit.
++ * idle), read back from a phone. Covers the 44.1/48k preset selection,
++ * mono channel select, mute/volume and protection thresholds. The
++ * speaker-protection coefficients 0x62-0x69 are each unit's own:
++ * fs1860_calibrate() computes them from the amp's factory calibration.
 + */
 +static const struct fs1860_reg fs1860_config[] = {
 +	{ 0x04, 0x801b }, { 0x06, 0xff00 }, { 0x08, 0x01fe }, { 0x0a, 0x0400 },
-+	{ 0x62, 0x7f10 }, { 0x63, 0x8e4f }, { 0x64, 0x8c27 }, { 0x65, 0x8c27 },
-+	{ 0x66, 0x8c27 }, { 0x67, 0x8c27 }, { 0x68, 0x89a6 }, { 0x69, 0x873c },
 +	{ 0x6a, 0x0a05 }, { 0x6b, 0x2015 }, { 0x6c, 0x402a },
 +	{ 0x72, 0x0a53 }, { 0x73, 0xeb59 }, { 0x74, 0x0a53 },
 +	{ 0x77, 0x000b }, { 0x78, 0x0016 }, { 0x79, 0x000b },
@@ -318,6 +318,85 @@ index 0000000000000000000000000000000000000000..0084a6dc8cb6bf3a6372531f4cd2c8cf
 +	return ret;
 +}
 +
++/*
++ * The speaker-protection coefficients from this amp's factory calibration,
++ * as libfs1860.so's fs16xx_check_calibration() and
++ * fs16xx_update_coef_from_r25() compute them (run in emulation against
++ * captured registers; docs/drivers/fs1860.md, "Per-unit calibration"):
++ *
++ * - 0xe8 (behind the access key) holds the calibration: its low byte less
++ *   15 counts the OTP writes (none, or 0xff10: not calibrated, and the
++ *   coefficients keep their defaults, as on Android); its high byte is
++ *   R25, the speaker's resistance at 25 C, as a step from the nominal:
++ *   bit 7 below it, bits 6:0 the steps of step/100.
++ * - The nominal comes from the speaker setting (0x0a bits 10:9 pick k of
++ *   4, 6, 7, 8): R25 nominal k << 10, step k * 1612 / 8, R25 allowed
++ *   from 3k << 8 to 5k << 8.
++ * - 0xe6's high byte is the temperature coefficient (143 if it reads 0).
++ * - With A = coefficient * 2560000 / R25, each register is
++ *   A * 65535 / ((t_i - m / 2) * f + 65535) for the speaker model's eight
++ *   points t_i, f and m from the preset's header; 0x63-0x69 take points 0-6
++ *   and 0x62 point 7. In 32 bits, wrapping where the library's do.
++ */
++#define FS1860_REG_SPKSET	0x0a
++#define FS1860_REG_TEMPCOEF	0xe6
++#define FS1860_REG_OTPCAL	0xe8
++#define FS1860_PRESET_SPK_T	48	/* 8 x u16, the model's points */
++#define FS1860_PRESET_SPK_F	70	/* u16 */
++#define FS1860_PRESET_SPK_M	72	/* u16 */
++
++static u16 fs1860_le16(const u8 *p)
++{
++	return p[0] | p[1] << 8;
++}
++
++/* with the access key held */
++static void fs1860_calibrate(struct fs1860 *fs, const u8 *preset)
++{
++	static const u8 spkset_k[4] = { 4, 6, 7, 8 };
++	struct device *dev = &fs->client->dev;
++	u32 k, r0, step, delta, r25, a, num, m, f;
++	int spkset, otp, tc, i;
++	u16 coef[8];
++	u8 b;
++
++	spkset = fs1860_read(fs, FS1860_REG_SPKSET);
++	otp = fs1860_read(fs, FS1860_REG_OTPCAL);
++	tc = fs1860_read(fs, FS1860_REG_TEMPCOEF);
++	if (spkset < 0 || otp < 0 || tc < 0) {
++		dev_warn(dev, "can't read the calibration: protection left at its defaults\n");
++		return;
++	}
++	if ((otp & 0xff) <= 0xf || otp == 0xff10) {
++		dev_info(dev, "not calibrated (OTP %04x): protection left at its defaults\n", otp);
++		return;
++	}
++	k = spkset_k[(spkset >> 9) & 3];
++	r0 = k << 10;
++	step = k * 1612 >> 3;
++	b = otp >> 8;
++	delta = step * (b & 0x7f) / 100;
++	r25 = b & 0x80 ? r0 - delta : r0 + delta;
++	if (!r25 || r25 < (3 * k << 8) || r25 > (5 * k << 8)) {
++		dev_warn(dev, "R25 %u out of range (OTP %04x): protection left at its defaults\n",
++			 r25, otp);
++		return;
++	}
++	tc = tc >> 8 ? tc >> 8 : 143;
++	a = (u32)tc * 2560000 / r25;
++	num = (a << 16) - a;
++	m = fs1860_le16(preset + FS1860_PRESET_SPK_M) >> 1;
++	f = fs1860_le16(preset + FS1860_PRESET_SPK_F);
++	for (i = 0; i < 8; i++) {
++		u32 t = fs1860_le16(preset + FS1860_PRESET_SPK_T + 2 * i);
++
++		coef[i] = num / ((t - m) * f + 65535);
++		fs1860_write(fs, i < 7 ? 0x63 + i : 0x62, coef[i]);
++	}
++	dev_info(dev, "speaker R25 %u (OTP %04x), temperature coefficient %d: protection %04x %04x %04x %04x %04x %04x %04x %04x\n",
++		 r25, otp, tc, coef[7], coef[0], coef[1], coef[2], coef[3], coef[4], coef[5], coef[6]);
++}
++
 +static int fs1860_init_chip(struct fs1860 *fs)
 +{
 +	const struct firmware *fw;
@@ -335,13 +414,17 @@ index 0000000000000000000000000000000000000000..0084a6dc8cb6bf3a6372531f4cd2c8cf
 +		return ret;
 +	}
 +	ret = fs1860_load_preset(fs, fw);
-+	release_firmware(fw);
-+	if (ret)
++	if (ret) {
++		release_firmware(fw);
 +		return ret;
++	}
 +
 +	fs1860_write(fs, FS1860_REG_ACCKEY, FS1860_ACCKEY_UNLOCK);
 +	ret = fs1860_write_table(fs, fs1860_config, ARRAY_SIZE(fs1860_config));
++	if (!ret)
++		fs1860_calibrate(fs, fw->data);
 +	fs1860_write(fs, FS1860_REG_ACCKEY, 0);
++	release_firmware(fw);
 +	if (!ret)
 +		ret = fs1860_set_volume(fs, fs->volume);
 +	if (ret)

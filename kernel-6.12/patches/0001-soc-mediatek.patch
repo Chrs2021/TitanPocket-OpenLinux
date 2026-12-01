@@ -35,13 +35,13 @@ console before the display driver binds.
 ---
  drivers/soc/mediatek/Kconfig            |   44 +
  drivers/soc/mediatek/Makefile           |    4 +
- drivers/soc/mediatek/mt6771-scp.c       | 1380 +++++++++++++
- drivers/soc/mediatek/mt6771-spm.c       | 2342 +++++++++++++++++++++++
+ drivers/soc/mediatek/mt6771-scp.c       | 1431 ++++++++++++++
+ drivers/soc/mediatek/mt6771-spm.c       | 2384 +++++++++++++++++++++++
  drivers/soc/mediatek/mtk-lk-fb.c        |  249 +++
  drivers/soc/mediatek/mtk-mcdi.c         |  264 +++
  include/linux/soc/mediatek/mt6771-spm.h |   14 +
  include/linux/soc/mediatek/mtk-mcdi.h   |   17 +
- 8 files changed, 4314 insertions(+)
+ 8 files changed, 4407 insertions(+)
 
 diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
 index 1b7afb19ccd637471ad82ad833f589cb0f9405b1..cc73ddf801462547795930636f466c91eb5a83e9 100644
@@ -125,10 +125,10 @@ index 6830512848fd0feb2d559894ac1b88397b487e91..e02ca4c3f3ef7dd57b0ee87c32237f18
  obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 diff --git a/drivers/soc/mediatek/mt6771-scp.c b/drivers/soc/mediatek/mt6771-scp.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5c7ca4d1bbcc185f4d6f3a5f97f6df511c2b422
+index 0000000000000000000000000000000000000000..e5ebe8e3bff03198a92cecd67d93d93dc71bdcc7
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6771-scp.c
-@@ -0,0 +1,1380 @@
+@@ -0,0 +1,1431 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MT6771 SCP (Cortex-M4, MediaTek's tinysys firmware) and its sensor hub
@@ -268,6 +268,20 @@ index 0000000000000000000000000000000000000000..b5c7ca4d1bbcc185f4d6f3a5f97f6df5
 +#define SCP_SLEEP_NO_WAKEUP	2
 +#define SCP_SLEEP_NO_CONDITION	3
 +#define IPI_SCP_A_READY		12
++#define IPI_APCCCI		13
++
++/* IPI_APCCCI's message: the vendor's struct ccci_ipi_msg (eccci fsm) */
++struct scp_ccci_msg {
++	u16 md_id;
++	u16 op_id;
++	u32 data;
++} __packed;
++
++#define CCCI_OP_SCP_STATE	0
++#define CCCI_OP_MD_STATE	1
++#define CCCI_OP_SHM_INIT	2
++
++int mt6771_scp_ccci_shm_init(phys_addr_t base);
 +#define IPI_CHRE		24
 +#define IPI_CHREX		25
 +#define IPI_SCP_PLL_CTRL	26
@@ -1038,6 +1052,14 @@ index 0000000000000000000000000000000000000000..b5c7ca4d1bbcc185f4d6f3a5f97f6df5
 +		complete(&scp->ready_done);
 +		break;
 +	}
++	case IPI_APCCCI: {
++		struct scp_ccci_msg m = {};
++
++		memcpy(&m, data, min_t(u32, len, sizeof(m)));
++		dev_info(scp->dev, "modem channel: SCP sends op %u, %#x\n",
++			 m.op_id, m.data);
++		break;
++	}
 +	case IPI_SENSOR: {
 +		const struct notify_rsp *n = (const void *)data;
 +
@@ -1309,6 +1331,34 @@ index 0000000000000000000000000000000000000000..b5c7ca4d1bbcc185f4d6f3a5f97f6df5
 +	return devm_iio_device_register(scp->dev, indio);
 +}
 +
++/*
++ * The modem's channel to the SCP (CCISM, the vendor's FEATURE_SCP_CCCI_SUPPORT,
++ * on for MT6771): once the modem acknowledges CCISM_SHM_INIT, the AP clears
++ * the CCISM_SCP region of the modem's shared memory and gives the SCP its
++ * address with IPI_APCCCI (eccci fsm/ccci_fsm_scp.c, fsm_ccism_init_ack_handler).
++ * The message is the vendor's struct ccci_ipi_msg: modem id, operation, one
++ * data word. titan_modem calls this through symbol_get().
++ */
++static struct mt6771_scp *scp_ccci;
++
++int mt6771_scp_ccci_shm_init(phys_addr_t base)
++{
++	struct scp_ccci_msg m = { .md_id = 0, .op_id = CCCI_OP_SHM_INIT };
++	struct mt6771_scp *scp = READ_ONCE(scp_ccci);
++	int ret;
++
++	if (!scp || !scp->ready)
++		return -ENODEV;
++	if (upper_32_bits(base))
++		return -ERANGE;		/* the vendor's message holds 32 bits */
++	m.data = lower_32_bits(base);
++	ret = scp_ipi_send(scp, IPI_APCCCI, &m, sizeof(m));
++	dev_info(scp->dev, "modem channel (CCISM) at %pa given to the SCP: %d\n",
++		 &base, ret);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6771_scp_ccci_shm_init);
++
 +/* ---- probe ---- */
 +
 +static int mt6771_scp_probe(struct platform_device *pdev)
@@ -1450,6 +1500,7 @@ index 0000000000000000000000000000000000000000..b5c7ca4d1bbcc185f4d6f3a5f97f6df5
 +		dev_warn(dev, "SCP not ready (PC %#x)\n",
 +			 readl(scp->cfg + SCP_DEBUG_PC));
 +	platform_set_drvdata(pdev, scp);
++	WRITE_ONCE(scp_ccci, scp);
 +	dbg = debugfs_create_dir("mt6771-scp", NULL);
 +	if (scp->log)
 +		debugfs_create_file("log", 0400, dbg, scp, &scp_log_fops);
@@ -1511,10 +1562,10 @@ index 0000000000000000000000000000000000000000..b5c7ca4d1bbcc185f4d6f3a5f97f6df5
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/soc/mediatek/mt6771-spm.c b/drivers/soc/mediatek/mt6771-spm.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..2230d25aca1c2710ff3be43e25ec6a727ae6c373
+index 0000000000000000000000000000000000000000..6c16b8a8f1b0f72abc7aeea4b21e9a1f5959f617
 --- /dev/null
 +++ b/drivers/soc/mediatek/mt6771-spm.c
-@@ -0,0 +1,2342 @@
+@@ -0,0 +1,2384 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MT6771 SPM: resource requests and system suspend.
@@ -1756,11 +1807,12 @@ index 0000000000000000000000000000000000000000..2230d25aca1c2710ff3be43e25ec6a72
 +/*
 + * The SSPM's SUSPEND puts VS1 into low power while SRCLKEN0 is down
 + * (BUCK_VS1_OP_EN bit 1, OP_CFG bit 1; its RESUME clears the enable again;
-+ * docs/sspm-firmware.md). Off by default here: the enable is cleared again
-+ * as soon as the SSPM answers, so VS1 sleeps at full power, to see whether
-+ * the sleep resets follow it.
++ * docs/sspm-firmware.md), as MediaTek's suspend table wants. On by default
++ * since 2026-11-23 (docs/sleep-floor.md); off clears the enable again as soon
++ * as the SSPM answers, so VS1 sleeps at full power (the reset experiment of
++ * kernel #123, which didn't move the resets).
 + */
-+static bool vs1_sleep_lp;
++static bool vs1_sleep_lp = true;
 +module_param(vs1_sleep_lp, bool, 0644);
 +MODULE_PARM_DESC(vs1_sleep_lp, "Leave VS1 in the SSPM's low-power mode in suspend (else full power)");
 +
@@ -3821,15 +3873,56 @@ index 0000000000000000000000000000000000000000..2230d25aca1c2710ff3be43e25ec6a72
 +	return mt6771_spm_hold(spm_regmap);
 +}
 +
++/*
++ * The UFS reference clock's 26 MHz buffer (MT6358 XO_EXTBUF7, the vendor's
++ * CLK_BUF_UFS). LK leaves it in software mode and on (DCXO_CW11 mode 0,
++ * EN_M 1), and 6.12's UFS driver asks for its reference clock through the
++ * host's REFCLK_CTRL only, so the buffer would run through every sleep. The
++ * vendor's UFS driver switches it off whenever UFS is in hibern8
++ * (ufs_mtk_pltfrm_xo_ufs_req(): clk_buf_ctrl(CLK_BUF_UFS, false)), and its
++ * suspend table wants it off. Here it goes off in the noirq phase, after UFS's
++ * own system suspend (link in hibern8, VCC off), and back on in the noirq
++ * resume, before UFS resumes; through the SET/CLR registers, as the SSPM also
++ * writes DCXO_CW11. xo_ufs_off=0 leaves it on (docs/sleep-floor.md).
++ */
++#define MT6358_DCXO_CW11	0x7a2
++#define MT6358_DCXO_CW11_SET	0x7a4
++#define MT6358_DCXO_CW11_CLR	0x7a6
++#define XO_EXTBUF7_MODE		GENMASK(12, 11)
++#define XO_EXTBUF7_EN_M		BIT(13)
++
++static bool xo_ufs_off = true;
++module_param(xo_ufs_off, bool, 0644);
++MODULE_PARM_DESC(xo_ufs_off, "Switch the UFS 26 MHz clock buffer (XO_EXTBUF7) off in suspend");
++static bool xo_ufs_was_on;
++
 +static int mt6771_spm_suspend_noirq(struct device *dev)
 +{
++	unsigned int v;
++
 +	spm_crumb(CRUMB_SLEEP);
++	xo_ufs_was_on = false;
++	/* only from software mode and on, as LK leaves it */
++	if (xo_ufs_off && crumb_map && !regmap_read(crumb_map, MT6358_DCXO_CW11, &v) &&
++	    !(v & XO_EXTBUF7_MODE) && (v & XO_EXTBUF7_EN_M)) {
++		regmap_write(crumb_map, MT6358_DCXO_CW11_CLR, XO_EXTBUF7_EN_M);
++		xo_ufs_was_on = true;
++		if (!regmap_read(crumb_map, MT6358_DCXO_CW11, &v))
++			dev_info_once(dev, "suspend: UFS clock buffer %s (DCXO_CW11 0x%x)\n",
++				      v & XO_EXTBUF7_EN_M ? "still on" : "off", v);
++	}
 +	return 0;
 +}
 +
 +static int mt6771_spm_resume_noirq(struct device *dev)
 +{
 +	spm_crumb(CRUMB_WOKE);
++	if (xo_ufs_was_on) {
++		regmap_write(crumb_map, MT6358_DCXO_CW11_SET, XO_EXTBUF7_EN_M);
++		xo_ufs_was_on = false;
++		/* the vendor waits up to 100 us after the clock before leaving hibern8 */
++		usleep_range(100, 200);
++	}
 +	return 0;
 +}
 +

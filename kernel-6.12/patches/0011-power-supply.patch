@@ -13,9 +13,9 @@ while userspace sets charge_behaviour to inhibit-charge (a charge limit).
 ---
  drivers/power/supply/Kconfig          |   7 +
  drivers/power/supply/Makefile         |   1 +
- drivers/power/supply/mt6370-charger.c | 190 +++++++++-
- drivers/power/supply/oz8806_battery.c | 525 ++++++++++++++++++++++++++
- 4 files changed, 721 insertions(+), 2 deletions(-)
+ drivers/power/supply/mt6370-charger.c | 190 ++++++++-
+ drivers/power/supply/oz8806_battery.c | 531 ++++++++++++++++++++++++++
+ 4 files changed, 727 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
 index bcfa63fb9f1e207b92ca1cf675165ca861d3dc93..fdaa82a768ff866a8f948c68a9ed6fa76143945a 100644
@@ -356,10 +356,10 @@ index 16ffa927147f68c5b2394da6a73e0cb9de8eff85..45bbabbc32c640405db60a4aefdf1c2e
  		return ret;
 diff --git a/drivers/power/supply/oz8806_battery.c b/drivers/power/supply/oz8806_battery.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..516e7832d454426b2b4e6c6e3a91a7b9c23029e6
+index 0000000000000000000000000000000000000000..8a7806bf4912c7d8f908fdd28d0fbab5107f8fb6
 --- /dev/null
 +++ b/drivers/power/supply/oz8806_battery.c
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,531 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * O2Micro OZ8806 battery fuel gauge driver for the Unihertz Titan Pocket.
@@ -408,7 +408,13 @@ index 0000000000000000000000000000000000000000..516e7832d454426b2b4e6c6e3a91a7b9
 + * 4.40 V of the gauge's config_data, so a full anchor at 4.35 V never fired.
 + */
 +#define OZ8806_CV_MV		4350
-+#define OZ8806_EOC_MA		300
++/*
++ * Full only once the charger itself ends the charge (the battery node's
++ * charge-term-current, 150 mA, the vendor's ieoc). At 300 mA the anchor fired
++ * mid-taper: 2026-11-30 the count went 89 -> 100 % at 297 mA, and the cell
++ * rested afterwards at 4.28 V (~92 %), so the percentage read high all day.
++ */
++#define OZ8806_EOC_MA		150
 +#define OZ8806_EOD_MV		3450
 +
 +#define OZ8806_POLL_MS		5000

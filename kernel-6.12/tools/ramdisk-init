@@ -6,6 +6,9 @@
 # Debian's root read-only and switch_roots to systemd, which checks and
 # remounts it read-write. The gadget stays up and Debian configures usb0.
 #
+# With titan.root, a system image on that partition comes first when there
+# is one (image_root: an image-based system, docs/mainline.md "Boot ramdisk and test loop").
+#
 # Without titan.root, or when the root cannot be mounted, it stays in a
 # rescue mode: a short report of what the kernel found in the kernel log
 # (and on the screen console), telnet on 172.16.42.1 and a shell on ttyGS0.
@@ -66,6 +69,96 @@ report() {
 	log "summary: input [$(sed -n 's/^N: Name=//p' /proc/bus/input/devices 2>/dev/null | tr '\n' ' ')]"
 }
 
+# An image-based system (docs/mainline.md, "Boot ramdisk and test loop"): on the root
+# partition, /titan holds read-only system images (images/NAME.erofs) and
+# the phone's own state. It is used when /titan/current names an image and
+# /titan/disabled doesn't exist; otherwise, and whenever something here
+# fails, the partition's classic Debian root boots as before.
+#
+#   /titan/current, /titan/previous   an image's NAME each (previous: rollback)
+#   /titan/boot-tries                 image boots since the last good one
+#   /titan/failed                     the image rolled back from, last time
+#   /titan/dev                        exists: /usr/local writable (development)
+#   /titan/state/                     etc/{upper,work}, var, home, root, dev/{upper,work}
+#
+# Each image boot counts a try; titan-boot-ok.service clears the count once
+# systemd is up. At MAX_TRIES the previous image boots instead (current and
+# previous swap places, the failed one is noted); with no previous image to
+# fall back to, the classic root does. The image's root is read-only; /etc is
+# the image's with the phone's changes over it (overlayfs), /var, /home and
+# /root are the phone's (bind mounts, seeded from the image the first time),
+# and the partition itself is at /sysroot (for titan-update).
+MAX_TRIES=3
+image_root() {
+	local t=/sysroot/titan s tries prev
+	mkdir -p /sysroot /newroot
+	# a look first, read-only: without an image to boot, nothing has written to
+	# the partition and the classic root mounts as it always has
+	mount -t ext4 -o ro "$1" /sysroot || return 1
+	if [ ! -f $t/current ] || [ -e $t/disabled ]; then
+		umount /sysroot
+		return 1
+	fi
+	if ! mount -o remount,rw /sysroot; then
+		log "image mode: can't write to $1"
+		umount /sysroot
+		return 1
+	fi
+	img=$(cat $t/current)
+	tries=$(cat $t/boot-tries 2>/dev/null)
+	case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+	if [ "$tries" -ge $MAX_TRIES ]; then
+		prev=$(cat $t/previous 2>/dev/null)
+		if [ -n "$prev" ] && [ "$prev" != "$img" ] && [ -f "$t/images/$prev.erofs" ]; then
+			log "image $img failed $tries boots; back to $prev"
+			echo "$img" > $t/failed
+			echo "$prev" > $t/current
+			rm -f $t/previous
+			img=$prev
+			tries=0
+		else
+			log "image $img failed $tries boots and there's no image to go back to"
+			umount /sysroot
+			return 1
+		fi
+	fi
+	echo $((tries + 1)) > $t/boot-tries
+	sync
+	if ! { mount -t erofs -o ro "$t/images/$img.erofs" /newroot 2>/dev/null ||
+	       mount -t erofs -o ro,loop "$t/images/$img.erofs" /newroot; }; then
+		log "image $img: can't mount $t/images/$img.erofs"
+		umount /sysroot
+		return 1
+	fi
+	if ! { [ -e /newroot/sbin/init ] || [ -L /newroot/sbin/init ]; } || [ ! -d /newroot/sysroot ]; then
+		log "image $img: no /sbin/init or /sysroot in it"
+		umount /newroot /sysroot
+		return 1
+	fi
+	s=$t/state
+	mkdir -p $s/etc/upper $s/etc/work $s/var $s/home $s/root
+	# the first boot of the state: /var and /root as the image has them
+	[ -e $s/var/.seeded ] || { cp -a /newroot/var/. $s/var/ && touch $s/var/.seeded; }
+	[ -e $s/root/.seeded ] || { cp -a /newroot/root/. $s/root/ && touch $s/root/.seeded; }
+	if ! mount -t overlay -o lowerdir=/newroot/etc,upperdir=$s/etc/upper,workdir=$s/etc/work \
+		overlay /newroot/etc ||
+	   ! mount --bind $s/var /newroot/var ||
+	   ! mount --bind $s/home /newroot/home ||
+	   ! mount --bind $s/root /newroot/root; then
+		log "image $img: can't lay the state over it"
+		umount /newroot/root /newroot/home /newroot/var /newroot/etc 2>/dev/null
+		umount /newroot /sysroot
+		return 1
+	fi
+	if [ -e $t/dev ]; then
+		mkdir -p $s/dev/upper $s/dev/work
+		mount -t overlay -o lowerdir=/newroot/usr/local,upperdir=$s/dev/upper,workdir=$s/dev/work \
+			overlay /newroot/usr/local && log "image $img: /usr/local writable (development)"
+	fi
+	mount --move /sysroot /newroot/sysroot
+	return 0
+}
+
 # The USB PHY's 26 MHz reference gate (apmixedsys 0x20 bit 4, set = on),
 # which the tree's PHY nodes don't name: if the device controller did not
 # probe, open it and bind the controller again
@@ -117,6 +210,15 @@ if grep -qw titan.root /proc/cmdline; then
 		[ $n -gt 100 ] && break
 		usleep 100000
 	done
+	# the image-based system first, when the partition has one (image_root)
+	if [ -n "$root" ] && [ -b "$root" ] && image_root "$root"; then
+		log "switching to image $img on $root"
+		umount /sys/kernel/config /dev/pts 2>/dev/null
+		mount --move /dev /newroot/dev
+		mount --move /proc /newroot/proc
+		mount --move /sys /newroot/sys
+		exec switch_root /newroot /sbin/init
+	fi
 	if [ -n "$root" ] && mkdir -p /newroot &&
 	   mount -t ext4 -o ro "$root" /newroot &&
 	   { [ -e /newroot/sbin/init ] || [ -L /newroot/sbin/init ]; }; then

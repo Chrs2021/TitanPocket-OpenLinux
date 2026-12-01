@@ -11,16 +11,91 @@ suspend: with the clock prepared, the clock controller stayed
 runtime-active and held the MFG_ASYNC power domain on whenever the GPU
 was idle.
 ---
- drivers/gpu/drm/panfrost/panfrost_device.c | 74 ++++++++++++++++------
- drivers/gpu/drm/panfrost/panfrost_device.h |  2 +
- drivers/gpu/drm/panfrost/panfrost_drv.c    | 10 +++
- 3 files changed, 67 insertions(+), 19 deletions(-)
+ drivers/gpu/drm/panfrost/panfrost_device.c | 137 +++++++++++++++++----
+ drivers/gpu/drm/panfrost/panfrost_device.h |   6 +
+ drivers/gpu/drm/panfrost/panfrost_drv.c    |  10 ++
+ 3 files changed, 132 insertions(+), 21 deletions(-)
 
 diff --git a/drivers/gpu/drm/panfrost/panfrost_device.c b/drivers/gpu/drm/panfrost/panfrost_device.c
-index a45e4addcc19a391c74c6a0c084b2be7a0f61373..f2e1a1ce9eef06af7a50997e4c63b0163b6f4d33 100644
+index a45e4addcc19a391c74c6a0c084b2be7a0f61373..7d4ac38b66dea972706ce713edf170840e950c95 100644
 --- a/drivers/gpu/drm/panfrost/panfrost_device.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_device.c
-@@ -403,10 +403,50 @@ void panfrost_device_reset(struct panfrost_device *pfdev)
+@@ -124,6 +124,41 @@ static void panfrost_regulator_fini(struct panfrost_device *pfdev)
+ 	regulator_bulk_disable(pfdev->comp->num_supplies, pfdev->regulators);
+ }
+ 
++/*
++ * The GPU's SRAM rail, where the device tree names it as "sram" and the OPP
++ * table doesn't (MT6771: VSRAM_GPU held at 0.9 V, above the top OPP's VGPU).
++ * MediaTek's kernel has it off with VGPU going into suspend (its suspend
++ * golden table, LDO_VSRAM_GPU_CON0 0). With sram_off (the default), system
++ * suspend does the same once GPU_PM_VREG_OFF has dropped VGPU, and resume
++ * brings it back first.
++ */
++static bool sram_off = true;
++module_param(sram_off, bool, 0644);
++MODULE_PARM_DESC(sram_off, "Switch the GPU's SRAM rail (sram-supply) off in system suspend");
++
++static int panfrost_sram_init(struct panfrost_device *pfdev)
++{
++	struct regulator *reg = devm_regulator_get_optional(pfdev->dev, "sram");
++	int ret;
++
++	if (IS_ERR(reg))
++		return PTR_ERR(reg) == -ENODEV ? 0 : PTR_ERR(reg);
++	ret = regulator_enable(reg);
++	if (ret) {
++		dev_err(pfdev->dev, "failed to enable the sram supply: %d\n", ret);
++		return ret;
++	}
++	pfdev->sram = reg;
++	return 0;
++}
++
++static void panfrost_sram_fini(struct panfrost_device *pfdev)
++{
++	if (pfdev->sram && !pfdev->sram_is_off)
++		regulator_disable(pfdev->sram);
++	pfdev->sram = NULL;
++}
++
+ static void panfrost_pm_domain_fini(struct panfrost_device *pfdev)
+ {
+ 	int i;
+@@ -229,10 +264,14 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 			goto out_devfreq;
+ 	}
+ 
++	err = panfrost_sram_init(pfdev);
++	if (err)
++		goto out_regulator;
++
+ 	err = panfrost_reset_init(pfdev);
+ 	if (err) {
+ 		dev_err(pfdev->dev, "reset init failed %d\n", err);
+-		goto out_regulator;
++		goto out_sram;
+ 	}
+ 
+ 	err = panfrost_pm_domain_init(pfdev);
+@@ -272,6 +311,8 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 	panfrost_pm_domain_fini(pfdev);
+ out_reset:
+ 	panfrost_reset_fini(pfdev);
++out_sram:
++	panfrost_sram_fini(pfdev);
+ out_regulator:
+ 	panfrost_regulator_fini(pfdev);
+ out_devfreq:
+@@ -290,6 +331,7 @@ void panfrost_device_fini(struct panfrost_device *pfdev)
+ 	panfrost_pm_domain_fini(pfdev);
+ 	panfrost_reset_fini(pfdev);
+ 	panfrost_devfreq_fini(pfdev);
++	panfrost_sram_fini(pfdev);
+ 	panfrost_regulator_fini(pfdev);
+ 	panfrost_clk_fini(pfdev);
+ }
+@@ -403,10 +445,50 @@ void panfrost_device_reset(struct panfrost_device *pfdev)
  	panfrost_job_enable_interrupts(pfdev);
  }
  
@@ -71,7 +146,7 @@ index a45e4addcc19a391c74c6a0c084b2be7a0f61373..f2e1a1ce9eef06af7a50997e4c63b016
  	panfrost_device_reset(pfdev);
  	panfrost_devfreq_resume(pfdev);
  
-@@ -426,12 +466,16 @@ static int panfrost_device_runtime_suspend(struct device *dev)
+@@ -426,14 +508,25 @@ static int panfrost_device_runtime_suspend(struct device *dev)
  	panfrost_gpu_suspend_irq(pfdev);
  	panfrost_gpu_power_off(pfdev);
  
@@ -87,8 +162,17 @@ index a45e4addcc19a391c74c6a0c084b2be7a0f61373..f2e1a1ce9eef06af7a50997e4c63b016
 +	bool clk_sys;
  	int ret;
  
++	if (pfdev->sram_is_off) {
++		ret = regulator_enable(pfdev->sram);
++		if (ret)
++			return ret;
++		pfdev->sram_is_off = false;
++	}
++
  	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF)) {
-@@ -445,16 +489,13 @@ static int panfrost_device_resume(struct device *dev)
+ 		unsigned long freq = pfdev->pfdevfreq.fast_rate;
+ 		struct dev_pm_opp *opp;
+@@ -445,16 +538,13 @@ static int panfrost_device_resume(struct device *dev)
  		dev_pm_opp_put(opp);
  	}
  
@@ -110,7 +194,7 @@ index a45e4addcc19a391c74c6a0c084b2be7a0f61373..f2e1a1ce9eef06af7a50997e4c63b016
  	}
  
  	ret = pm_runtime_force_resume(dev);
-@@ -464,11 +505,8 @@ static int panfrost_device_resume(struct device *dev)
+@@ -464,11 +554,8 @@ static int panfrost_device_resume(struct device *dev)
  	return 0;
  
  err_resume:
@@ -124,25 +208,39 @@ index a45e4addcc19a391c74c6a0c084b2be7a0f61373..f2e1a1ce9eef06af7a50997e4c63b016
  err_clk:
  	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
  		dev_pm_opp_set_opp(dev, NULL);
-@@ -484,12 +522,10 @@ static int panfrost_device_suspend(struct device *dev)
+@@ -484,15 +571,23 @@ static int panfrost_device_suspend(struct device *dev)
  	if (ret)
  		return ret;
  
 -	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS)) {
 -		if (pfdev->bus_clock)
 -			clk_disable(pfdev->bus_clock);
--
--		clk_disable(pfdev->clock);
--	}
 +	/* with GPU_PM_RT the runtime suspend above turned the clocks off */
 +	if ((pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS)) &&
 +	    !(pfdev->comp->pm_features & BIT(GPU_PM_RT)))
 +		panfrost_clks_off(pfdev);
  
- 	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
+-		clk_disable(pfdev->clock);
+-	}
+-
+-	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
++	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF)) {
  		dev_pm_opp_set_opp(dev, NULL);
++		/* only behind VGPU: the SRAM rail must not drop below it */
++		if (pfdev->sram && READ_ONCE(sram_off)) {
++			ret = regulator_disable(pfdev->sram);
++			if (!ret)
++				pfdev->sram_is_off = true;
++			/* what the PMIC says, once a boot */
++			dev_info_once(dev, "suspend: sram supply %s\n",
++				      regulator_is_enabled(pfdev->sram) ? "still on" : "off");
++		}
++	}
+ 
+ 	return 0;
+ }
 diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
-index cffcb0ac7c11114fbbaadcbb8f8ed3e1f1a2719b..2be0c1626ba29cd0af23a248f6054d50aed825d1 100644
+index cffcb0ac7c11114fbbaadcbb8f8ed3e1f1a2719b..0baa4f4061c267072466e1d6e6cb6cb76e4f384b 100644
 --- a/drivers/gpu/drm/panfrost/panfrost_device.h
 +++ b/drivers/gpu/drm/panfrost/panfrost_device.h
 @@ -36,10 +36,12 @@ enum panfrost_drv_comp_bits {
@@ -158,6 +256,17 @@ index cffcb0ac7c11114fbbaadcbb8f8ed3e1f1a2719b..2be0c1626ba29cd0af23a248f6054d50
  };
  
  struct panfrost_features {
+@@ -108,6 +110,10 @@ struct panfrost_device {
+ 	struct clk *clock;
+ 	struct clk *bus_clock;
+ 	struct regulator_bulk_data *regulators;
++	/* the GPU's SRAM rail where it is not an OPP supply (MT6771), and
++	 * whether system suspend switched it off */
++	struct regulator *sram;
++	bool sram_is_off;
+ 	struct reset_control *rstc;
+ 	/* pm_domains for devices with more than one. */
+ 	struct device *pm_domain_devs[MAX_PM_DOMAINS];
 diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
 index c20a817dcd1f0e0914b484f252b8805e05d0b25c..30f599649e55fa1ef69a48f53e2431fbb2b2f5ba 100644
 --- a/drivers/gpu/drm/panfrost/panfrost_drv.c

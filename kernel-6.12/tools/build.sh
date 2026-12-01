@@ -34,7 +34,12 @@ do_config() {
 	# titanpocket-local.config: this checkout's own additions, if any (not published)
 	local extra=
 	[ -f "$KSRC/arch/arm64/configs/titanpocket-local.config" ] && extra=titanpocket-local.config
-	make -C "$KSRC" O="$O" defconfig titanpocket.config $extra
+	# titanpocket-trim.config: the modules the phone's image doesn't keep, off (tools/mainline/
+	# trim-config.sh writes it; TRIM=0 builds them all, as trim-config.sh needs after the
+	# image's module set grows)
+	local trim=
+	[ "${TRIM:-1}" = 1 ] && [ -f "$KSRC/arch/arm64/configs/titanpocket-trim.config" ] && trim=titanpocket-trim.config
+	make -C "$KSRC" O="$O" defconfig titanpocket.config $trim $extra
 	# report fragment options Kconfig dropped (unmet dependencies)
 	grep -E '^CONFIG_[A-Z0-9_]+=' "$KSRC/arch/arm64/configs/titanpocket.config" |
 	while IFS= read -r line; do
