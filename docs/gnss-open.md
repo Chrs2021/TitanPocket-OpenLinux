@@ -9,7 +9,8 @@ page is the current summary and takes precedence where they differ (a few
 of gnss.md's early sections, like "Verdict: replacing libmnl with open
 code", are history now).
 
-Last updated 2026-11-20 (the section "On demand, and the cells' seed").
+Last updated 2026-11-23 ("Offline: the almanac": the first offline run, and
+the BeiDou and GLONASS almanacs).
 
 ---
 
@@ -390,6 +391,23 @@ Measured:
   above); then it ran alongside the normal service (Location switched on),
   and with two daemons opening `/dev/stpgps` neither got an answer. The
   script now yields to the service and leaves Location as it found it.
+- **First offline run (2026-11-23, in a moving car, modem on):** no fix in
+  15 minutes. The script had to learn the on-demand daemon first (it now
+  holds a session with the hold file, runs the offline unit with
+  `TITAN_GNSS_ALWAYS=1` and keeps a wakelock). Online, the 15-minute
+  collection kept 32 satellites' almanac; its first fix came at about
+  120 s from GLONASS and BeiDou alone (4 and 3 locked), and GPS locked only
+  after that fix (5 at 180 s, 8-9 from 210 s). Offline, aimed with the
+  almanac at the 9 GPS satellites above the horizon (GLONASS and BeiDou
+  not aimed: no almanac of theirs), six sessions of 75 s found nothing
+  with either clock; one GPS satellite locked in the last minute. So the
+  gap is the first GPS lock, not the almanac's orbits: GPS didn't lock
+  before a fix online either. Two things may cause it, not yet separated:
+  the car's own Doppler (at 100 km/h up to about ±150 Hz on L1, against
+  the 101 Hz window) and the fixed GPS search term drifting as the crystal
+  warms (seen 2026-11-20). Next: a run standing still, then aiming GLONASS
+  and BeiDou offline (their almanacs) or widening the GPS window while
+  nothing is locked.
 
 **The satellite list (2026-11-18).** The status file now carries `"sats"`:
 every satellite above the horizon (from the orbits that aim the search, so
@@ -421,11 +439,63 @@ app shows it. The sky view behind GSV is now made from the same orbits and
 refreshed before anything is tracked; with a fresh file it is the same as
 before.
 
-Not covered offline: BeiDou and GLONASS (no almanac of theirs is decoded,
-so they are aimed only while a file or the chip's ephemeris is under 4 h
-old); a phone with no `position` (it waits); a phone moved far from the
-last fix (the seed must be within some tens of km, and fixes over 200 km
-from it are rejected).
+**BeiDou and GLONASS almanacs (2026-11-23).** The offline run above showed
+why GPS alone isn't enough: online, the first fix came from GLONASS and
+BeiDou. Their almanacs are now kept too, in `STATE/almanac-gnss.json`
+(newest entry per satellite, written as they come), and merged into the
+satellites to search whenever the orbits aren't fresh (the search and
+almanac tiers): `own02::nearest_aim` takes an almanac entry wherever the
+orbit beside it is too old, and any almanac entry (iode −1) aims for
+`ALMANAC_MAX_AGE`, GLONASS's included.
+
+- **BeiDou** (`navsub::bds_almanac`): D1 subframe 4 pages 1-24 are PRN
+  1-24, subframe 5 pages 1-6 PRN 25-30 and pages 11-23 PRN 31-43 (the
+  extended almanac). Each is a Keplerian entry like GPS's: √A, e, the
+  inclination as 0.30 semicircles plus a correction (geostationary
+  satellites: the correction alone), Ω₀, Ω̇, ω, M₀, a0, a1, t_oa in the BDT
+  week nearest the session. The broadcast orbits rotate a geostationary
+  satellite through a frame of its own; its almanac entry takes the
+  ordinary formula (`bds_position` checks iode −1). A range check on √A
+  (MEO about 5282, IGSO/GEO about 6493) and e turns away pages holding
+  other data.
+- **GLONASS** (`navsub::glo_almanac`, `GloAlmanacs`): strings 6-15 carry
+  five satellites a frame in pairs, an even string (health, slot, coarse
+  clock, the longitude of the first ascending node of the day, the
+  inclination's correction to 63°, eccentricity) and the odd one two
+  seconds after it (argument of perigee, the node's time, the draconic
+  period's correction to 43 200 s and its rate, the frequency channel);
+  string 5 gives the day within the four-year interval. A pair is kept the
+  second time the same one comes: the strings carry no check we can use,
+  and every satellite sends everyone's almanac, so a second copy comes
+  within minutes. Range checks (period, eccentricity, channel, slot, health)
+  drop frame 5's strings 14-15, which hold other data. The model
+  (`eph::glo_alm_position`): the node passage before the time asked
+  (orbit W, the period growing by its rate each orbit), the semi-major axis
+  from the draconic period with J2 (ICD A.3.1.3's iteration), the node
+  moving with J2 precession less the earth's turn, a Keplerian orbit from
+  there; the ICD's periodic J2 terms are left out.
+- **Checked against the broadcast orbits** (the 2026-10-29 window
+  recording, 113 s, and that day's broadcast file; position and velocity
+  differences only, no receiver): 12 GLONASS almanac entries 0.4-4.8 km
+  from the broadcast orbits 18-28 h after their reference times, the
+  velocity at most 0.63 m/s off (3.4 Hz of Doppler); 8 BeiDou entries
+  (C01-C04 geostationary, C25-C28 MEO) 0.6-3.0 km off 73 h on, at most
+  1 Hz. Taking a GLONASS pair the first time it came instead let in four
+  garbled ones (1700 to 47 000 km off): hence the second copy. The search
+  windows are 100 Hz and more. The test is `almanacs_vs_broadcast`
+  (ignored; it reads a local recording through `TITAN_NAV_LOG`,
+  `TITAN_NAV_BRDC`, `TITAN_NAV_NEAR`).
+- **Unit tests** (no recording): `bds_almanac` encodes pages from the
+  public broadcast excerpt's 21 BeiDou MEO and IGSO satellites and decodes
+  them within 1.3 km of the ephemeris over ±2 h; `glo_almanac` checks the
+  string layout, the day and Moscow time, that the model crosses the
+  equator northbound at the node's longitude at the node time and again
+  twelve orbits later, the pairing rule and the file round trip.
+
+Not covered offline: a phone with no `position` (it waits); a phone moved
+far from the last fix (the seed must be within some tens of km, and fixes
+over 200 km from it are rejected); BeiDou satellites past PRN 43, which no
+D1 almanac page carries.
 
 ## Time from the sky (2026-11-18)
 

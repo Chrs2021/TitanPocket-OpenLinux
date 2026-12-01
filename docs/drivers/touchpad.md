@@ -54,6 +54,36 @@ whole RMI4 device is torn down. Byte reads of the same address work later, so
 it is transient after F55's own register access. F55 (sensor electrode
 mapping) is not needed for reporting touches.
 
+## Phantom touches: the controller's baseline (2026-11-21, 6.12)
+
+With nothing touching the pad, the controller itself reports "finger" objects
+(F12 object type 1) at the corners and the x = 0 edge of its own coordinate
+space: raw x 720, y 0 with z ~219, and x 0 (y 0, 34 or 299) with z 60-110.
+They show for one report (~11 ms) and come back every 2-4 reports, so evdev
+sees a new tracking ID each time: 723 such touches in a 90 s hands-off
+capture (USB in), and 78 % of direct reads of the F12 data registers
+(0x06, page 0; polled at ~140 Hz for 5 s) held one with USB unplugged, so
+the charger is not the cause. The kernel passes them through unchanged. Real
+fingers never reach those coordinates (x 101-683, y 120-360 above). The pad
+also interrupts every ~11 ms while they last, which keeps the CPU busy.
+
+A fresh baseline clears them: after an F01 soft reset (command register 0x1b
+= 0x01) the data registers held no object in 680 reads. But the RMI4 core did
+not notice a reset it hadn't issued (no F01 interrupt, the chip left
+unconfigured), and the pad sent nothing more until the driver was rebound
+(`echo 1-0020 > /sys/bus/i2c/drivers/rmi4_i2c/unbind`, then `bind`; the
+probe resets the chip and configures it, and the device comes back as the
+same `event3`). After the rebind it was silent when idle and worked
+normally when used. Mainline's probe already soft-resets once at boot, so the baseline
+goes bad later; what triggers it is not known yet (candidates: the phone
+held or set down while the controller adapts, suspend/resume, USB plug
+events). The stock driver had a calibration call (`agold_touchpad_enable_cali`)
+that we never replaced.
+
+PDT on page 0 (read from 0xEE down): F34 (query 0x1c, ctrl 0x08), F01 (query
+0x20, command 0x1b, control 0x0c, data 0x04), F12 (query 0x3d, control 0x12,
+data 0x06; 4 objects of 8 bytes: type, x lo/hi, y lo/hi, z, wx, wy).
+
 ## Manual bring-up / debugging
 
 ```sh
@@ -73,6 +103,11 @@ grep -i rmi /proc/interrupts; cat /proc/bus/input/devices
   the AW9523 key handler when `touchpad_flag` is set).
 - F54 (needs V4L2), F34 firmware update and F55 are not enabled.
 - Pointer feel under a desktop (speed, palm handling) still needs tuning.
+- Phantom touches (above): for now a userspace watchdog rebinds the driver when
+  they appear (a contact parked in the edge band, x within 60 of either side or
+  y < 40, for 3 s; first run: caught one at x 27, y 172 within seconds, and the
+  pad was silent after). In the kernel this belongs in the RMI4 core's reset
+  path, so the driver reconfigures the chip itself.
 
 ## Desktop use (libinput)
 
@@ -91,6 +126,6 @@ almost every swipe. `/etc/libinput/local-overrides.quirks` sets
 `AttrPalmPressureThreshold=0` (pressure-based palm detection off) and
 `AttrPressureRange=40:25` for `Synaptics 63022-001`. Check it with
 `libinput quirks list /dev/input/event3`; compositors read it when the
-device is added (restart Weston). The remaining question is a design
-one: pointer, or scroll-only as on Android. libinput can't do scroll-only by
-itself; it would take a small daemon or compositor support.
+device is added (restart Weston). Under our own compositor (the compositor) the
+pad is scroll-only, read straight from evdev as a pointing stick: rest a thumb
+and lean it; libinput's pointer events from it are ignored there.

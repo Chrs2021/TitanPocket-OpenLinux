@@ -355,7 +355,7 @@ kernel, much of it MediaTek debug output logged as err/warn/notice (so no
 level filter separates it). Now:
 - the journal is in RAM, 96 MB ([debugging.md](debugging.md));
 - **Weston draws nothing while the screen is off**: the shell watches
-  `/run/titan-screen.off` (inotify) and keeps the compositor offscreen while
+  `/run/titan/screen.off` (inotify) and keeps the compositor offscreen while
   it exists (also after input or the idle timer). Before, every commit became
   a refused display update, two error lines each, several per second, after
   the GPU had rendered it (20 s off: ~70 → 0 lines, apart from one burst
@@ -413,7 +413,7 @@ The **volume keys** (same `mtk-kpd` device) step the speaker amp
 (`Speaker Amp Volume`, 0–255) by 8 per press or autorepeat, capped at 224
 (never full blast), only while the screen is on. The level is kept in
 `/var/lib/titan-audio/volume` and applied when the daemon starts (default
-160; the amp otherwise boots at 255). While `/run/titan-volume-keys.grab` exists, an app
+160; the amp otherwise boots at 255). While `/run/titan/volume-keys.grab` exists, an app
 owns the keys (the remote-control app sends the TV's volume) and the phone's volume
 is left alone.
 
@@ -429,7 +429,7 @@ the volume; if volume up came first, its step (made under 2 s before) is
 undone.
 
 **Screen off and on** (`panel()`), in order:
-- off: the `/run/titan-screen.off` flag (Weston stops drawing), the panel
+- off: the `/run/titan/screen.off` flag (Weston stops drawing), the panel
   blanked (fb0 blank 4), the Wi-Fi driver's suspend mode on
   (`SETSUSPENDMODE 1`), systemd-timesyncd stopped; then suspend;
 - on: the flag removed, the panel unblanked, **the backlight first**, then

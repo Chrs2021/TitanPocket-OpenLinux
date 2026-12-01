@@ -17,6 +17,10 @@ grep -q '^CONFIG_MTK_MT6771_MODEM=m' "$O/.config" || {
 	"$KDIR/scripts/config" --file "$O/.config" -m MTK_MT6771_MODEM
 	make -C "$KDIR" O="$O" -s olddefconfig
 }
+# building two of the tree's modules alone leaves a Module.symvers with only their symbols,
+# and the other out-of-tree builds (camera, video encoder) then miss the media core's: kept
+cp "$O/Module.symvers" "$O/Module.symvers.keep"
+trap 'mv -f "$O/Module.symvers.keep" "$O/Module.symvers"' EXIT
 make -C "$KDIR" O="$O" -j"$(nproc)" W=1 drivers/net/wwan/wwan.ko \
 	drivers/net/wwan/mt6771/titan_modem.ko
 mkdir -p "${OUT612:-$HERE/out612}"

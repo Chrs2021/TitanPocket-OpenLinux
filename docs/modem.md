@@ -903,6 +903,26 @@ stalled" line, 30 s more drops what was in flight and restarts the rings (`tx_fl
 real jam). The modem had asked for interface 0 on queue 3 and interface 1 on queue 2 both times; whether keeping them on
 queue 0 is the cause is not known.
 
+**The watch missed a jam while IMS was busy (2026-11-24, fixed 2026-11-25).** Since the queue mapping (IMS on queue 3) the
+jams kept coming: 4 in 9 hours of one boot, 3 caught and flushed. The fourth wasn't. Queue 0 (mobile data) had 128
+descriptors in flight and none finishing for over an hour, 568 packets waiting in the qdisc and 85,311 dropped, while
+queue 3 carried calls and SMS normally. The watch took any finished descriptor on any ring as progress, so the IMS
+traffic on queue 3 kept resetting it. It now watches each ring on its own: a ring with descriptors in flight and none of
+its own finished for 30 s gets the resume, 60 s the flush, whatever the other ring does (the stall line names the stuck
+queue). Loaded on the phone 2026-11-25 by reloading the module (`titan-modem` stop, `rmmod`, start); data and VoLTE came
+back at once. Not yet met a real jam with it.
+
+**LTE throughput and the IPv4 path (measured 2026-11-25, T-Mobile, a good signal).** IPv6: 0 of 50 pings lost, 42 ms
+average, a 20 MB download at 5.3 MB/s (42 Mbit/s; a 10 MB one from idle only 1.35 MB/s, the radio and TCP ramping up),
+3 MB uploaded at 0.5 MB/s, every CPU under 10 % busy during the download. IPv4 (464XLAT): 10-30 % of pings lost, about
+100 ms, a 20 MB download at 0.68 MB/s. The loss and the slowness are the carrier's NAT64, not tayga: pinging 1.1.1.1 at
+its NAT64 address over IPv6 (no tayga) lost 18 %, and downloading from the same IPv4 server through the NAT64 directly
+gave 0.48 MB/s; tayga showed no drops and almost no CPU. Nothing on the phone speeds IPv4 up; IPv6 is preferred anyway.
+
+**IMS default route (2026-11-25).** titan-ims sets `accept_ra=2` on the IMS interface for its address, which also took the
+router advertisement's default route at metric 1024, beside mobile data's at the same metric (seen on `ccmni3`). It now
+sets `accept_ra_defrtr=0` there too: the address still comes from the RA, the only default is its own at metric 4096.
+
 **The commands (`ltedata.py`), from the RIL (`libmtk-ril.so`, read as reference) and Android's log:**
 
 1. `AT+EDALLOW=1`: without it `AT+EAPNACT` gets `CME ERROR 5745`.
@@ -945,9 +965,42 @@ NetAgent's other `+EIF` reports (`ipupdate`, `ipchg`, `ra`, `ifdown`) are not ha
   1380 bytes, as tayga applies `clat`'s 1400 to the IPv6 side too (it reports the limit by ICMP, so TCP is unaffected). `titan-net status` shows `cell_ipv4`.
 - If the PDN goes down while LTE is meant to be up (`AT+CGACT?` inactive at two checks in a row), the daemon takes down `clat` and the address and starts over.
 - `cell off` stops `titan-modem` if the daemon started it, otherwise restarts it: taking down the only PDN detaches the modem.
+- `voice on` keeps the modem up and registered for calls, with `titan-ims` running, whatever data does. It is the default
+  for a fresh install since 2026-11-27 (before, a phone without a state file had no calls until `titan-net voice on`); a
+  saved state keeps the user's choice. At boot the daemon starts the modem first, without waiting for Wi-Fi.
+- **The registration watchdog** (voice, 2026-11-27). Enabling doesn't always reach the network (see "Status bar signal":
+  once no registration in 25 s, then 1-2 s on the next enable), and nothing tried again. While ModemManager says `enabled`
+  or `searching`, the daemon disables and enables the modem after 45 s without a registration, then after twice as long
+  each time, up to 10 minutes (so a phone out of coverage cycles every 10 minutes, not constantly). After two failed
+  cycles in a row it restarts `titan-modem` (a fresh boot of the modem), at most once an hour. A registration starts it
+  over; `disabled`, `locked` (a SIM PIN), `failed` (no SIM) and no modem aren't timed. Each action is logged with
+  ModemManager's state, the 3GPP registration state, the signal and the access technology, never identities, so the
+  failures can be counted and read. Its timing is unit-tested; not yet run on the phone.
 
 The modem service holds a wake lock, so the phone does not deep sleep once fallback has started. The fallback has not been tested with Wi-Fi losing
 its network while switched on, only with the switch.
+
+### The service in the image (2026-11-27)
+
+Until now the modem's pieces reached the phone only through `tools/modem/install.sh` over SSH, and the slim image
+(`userspace/debian/build-slim.sh`, slim-system.md) carried whatever the phone had. The image now
+installs them from the repo's builds, over the harvest:
+- the driver and the WWAN core from `modules/modem/out612` (`modules/modem/build612.sh`), stripped, into the
+  module tree;
+- `titan-modem.service`, `nvcopy.sh` and `save-core.sh` from `tools/modem` (one copy, used by install.sh too);
+- the phone daemons from `out/titan-phone` (`titan-mdd`, `titan-radioinit`, `titan-ltedata`, `titan-net`,
+  `titan-signal`, `titan-cellloc`, `titan-call-watch`, `titan-powerkey`, and the rest), `titan-ims` and
+  the Bluetooth headset daemon.
+
+The units that run phone service are enabled whatever the harvested phone had: ModemManager, `titan-net`,
+`titan-signal`, `titan-call-watch`, `titan-cellloc`, `titan-powerkey`, and the headset daemon when it was built. `titan-modem` stays not
+enabled, as `titan-net` starts it. The module pruning keeps `titan_modem` and `wwan` even when the phone was
+harvested with the modem off; before, an image harvested in airplane mode would have lost the driver. Files
+installed from the repo don't count in `harvest-debt.txt`.
+
+On the way, `modules/modem/out612` turned out to hold a build from 2026-11-19, older than the driver the phone runs
+since 2026-11-25 (the queue-jam fix, see "Mobile data"). install.sh would have put the old one back; it was rebuilt
+from the current source (the same size as the phone's build). Not yet checked: an image built this way, booted.
 
 ## IMS
 
@@ -1242,7 +1295,7 @@ network yet).**
   text to one number, accepted by the MMSC in 3 s (`m-send-conf`, status 0x80, OK) and received
   on the other phone (confirmed by the user).
 
-**SMS.** First run 2026-11-04, on the first try: one text received and stored, its report accepted (202), and two sent from the messages app, each accepted and acknowledged by the network within a second (RP-ACK), and both received by the other phone. On Android `volte_ua` has SMS handling and the `+g.3gpp.smsip` tag, and the RIL sends `AT+CMGS`; our capture holds only the set-up, with no message sent. `titan-ims` does it in SIP (TS 24.341): the registration's Contact carries `+g.3gpp.smsip`, and a `MESSAGE` of type `application/vnd.3gpp.sms` carries an RP-DATA (TS 24.011) with an SMS-SUBMIT or SMS-DELIVER (TS 23.040), to `tel:` the service centre from `AT+CSCA?`. A message is stored before it is acknowledged, in `/var/lib/titan-ims/messages.sqlite3` (mode 600); text and numbers never reach a log. Long messages go in parts and come back whole, in any order. `{"cmd": "sms", "to": ..., "text": ..., "class": 0-3 (optional)}` on the control socket sends one (the class sets the TP-DCS message class: 0 flash, 1 ME, 2 SIM, 3 TE; omitted means no class); the state follows as `sms-state`, and `sms` announces a new one. An incoming WAP push (8-bit data or a port-addressing header, which is how an MMS notification arrives) started an MMS download since 2026-11-19 (below); before, it was stored as an `[MMS - not downloaded]` placeholder, as a failed download still is. (The Rust client earlier mis-stored such a message because `CString` cannot hold the NUL bytes a WAP-push PDU carries; it now binds the body's raw bytes, and the messages app reads bodies lossily, so a bad row cannot blank the list.) Long messages, and non-GSM text, have only been tested offline: the published GSM 7-bit and SMS-DELIVER examples, and our encoders against our decoder (GSM, escapes, UCS2, emoji, up to 7 parts). The app is `userspace/titan-messages` (docs/desktop.md).
+**SMS.** First run 2026-11-04, on the first try: one text received and stored, its report accepted (202), and two sent from the messages app, each accepted and acknowledged by the network within a second (RP-ACK), and both received by the other phone. On Android `volte_ua` has SMS handling and the `+g.3gpp.smsip` tag, and the RIL sends `AT+CMGS`; our capture holds only the set-up, with no message sent. `titan-ims` does it in SIP (TS 24.341): the registration's Contact carries `+g.3gpp.smsip`, and a `MESSAGE` of type `application/vnd.3gpp.sms` carries an RP-DATA (TS 24.011) with an SMS-SUBMIT or SMS-DELIVER (TS 23.040), to `tel:` the service centre from `AT+CSCA?`. A message is stored before it is acknowledged, in `/var/lib/titan-ims/messages.sqlite3` (mode 600); text and numbers never reach a log. Long messages go in parts and come back whole, in any order. `{"cmd": "sms", "to": ..., "text": ..., "class": 0-3 (optional)}` on the control socket sends one (the class sets the TP-DCS message class: 0 flash, 1 ME, 2 SIM, 3 TE; omitted means no class); the state follows as `sms-state`, and `sms` announces a new one. Since 2026-11-29 a received text's `sms` event also carries its sender (`from`) and `text`, an `sms` command may carry a `tag` that comes back in its first `sms-state` (`sending`) or its `error`, so a client can follow its own message, and `status` carries the home network's `mccmnc`: Android's radio in titan-waydroid relays texts this way. An incoming WAP push (8-bit data or a port-addressing header, which is how an MMS notification arrives) started an MMS download since 2026-11-19 (below); before, it was stored as an `[MMS - not downloaded]` placeholder, as a failed download still is. (The Rust client earlier mis-stored such a message because `CString` cannot hold the NUL bytes a WAP-push PDU carries; it now binds the body's raw bytes, and the messages app reads bodies lossily, so a bad row cannot blank the list.) Long messages, and non-GSM text, have only been tested offline: the published GSM 7-bit and SMS-DELIVER examples, and our encoders against our decoder (GSM, escapes, UCS2, emoji, up to 7 parts). The app is `userspace/titan-messages` (docs/desktop.md).
 
 **USSD (2026-11-09: a code answered on the network; menus tested offline only).** The path is USSD over IMS ("USSI", TS 24.390), in `titan-ims` (the Rust
 one: `userspace/titan-ims-rs/src/ussd.rs` and the session in `ua.rs`). Why that path, from what was read rather than measured: on
@@ -1290,6 +1343,91 @@ but apparently not served. Registration and calls were unaffected; each install 
 network-initiated USSD (an incoming `INVITE` with a USSD body; we don't advertise `+g.3gpp.nw-init-ussi`, so the network should not
 send one). The dialers' USSD page has not been tried by touch. Sending a code reaches the carrier: ask first.
 
+**When the P-CSCF closes the connection (fixed and installed 2026-11-23).** On #13, after a
+30-minute standby run, the P-CSCF closed titan-ims's TCP connection (15:30:14). titan-ims made one
+silent attempt to connect again, which failed; the registration was still counted as live, so
+nothing happened until the refresh at 15:33 found no connection and the service exited. systemd's
+`RestartSec=120` (kept: a carrier remembers failed registrations) runs on monotonic time, which
+stops in suspend, so it registered again only at 15:35:23, when the screen came on: five minutes
+in which calls could not reach the phone. Now (`ua.rs`, `reconnect_now`) a closed main connection
+is answered at once, with a 30 s wake lock: up to three connects 2 s apart, then a registration
+refresh over the new connection; if all three fail, the service starts over. And a run that ends
+in an error holds a 150 s wake lock (`main.rs`), so the restart comes on time even with the screen
+off. The 61 unit tests pass; not yet seen against a real close.
+
+**App traffic on the IMS interface (fixed and installed 2026-11-23).** titan-ims puts a
+default route on the IMS interface at metric 4096, behind data's (1024) and Wi-Fi's (600), so its
+own sockets, bound to that interface, have a route. When data had no route (a drop at 14:49 that
+day), that became everyone's default: the wake log showed the messenger's HTTPS going out on the
+IMS interface at 15:00 and 15:05, to an APN meant for IMS only. The kernel has no policy routing
+(`CONFIG_IPV6_MULTIPLE_TABLES` off) and no owner or cgroup match for ip6tables, so titan-ims now
+adds `unreachable default metric 4095` next to its route: unbound sockets fail at once with no
+data route and retry when it is back, while a socket bound to the IMS interface takes the strict
+interface lookup (`RT6_LOOKUP_F_IFACE`), which skips the unreachable route on `lo`. Nothing else
+parses it: titan-net asks for the routes of a named interface, and `mms::cell_iface` takes only a
+`ccmni` or `clat` one.
+Installed 2026-11-23 15:52 (the old binary kept as `/usr/local/sbin/titan-ims.bak-1123`); it
+registered at once. `ip -6 route get` to an internet address picks data's interface (metric
+1024); with `oif` set to the IMS interface, as a bound socket's lookup is, it picks the IMS route
+(4096) and skips the unreachable one. Not yet seen: a real data drop with the route in place.
+
+## Carriers (2026-11-27)
+
+The phone stack was built on one network, T-Mobile US, and carried its values in code: the data
+APN `fast.t-mobile.com` (`titan-ims`, `titan-ltedata`), its XCAP and BSF hosts, the `X-TMUS-IMEI`
+header and its user agent token. It also split every IMSI as a 3-digit MNC, which is right in
+North America and a few other countries only. A 2-digit MNC network, most of Europe and Asia,
+would have got the wrong IMS home domain (`ims.mnc150.mcc234…` for `ims.mnc015.mcc234…`), and no
+APN or MMSC from the provider database.
+
+Now a small library, `titan-carrier` (`userspace/titan-carrier`), shared by `titan-ims`,
+`titan-ltedata` and `titan-signal`, works out everything carrier-specific from the SIM:
+
+- **The MNC's length** from the SIM's EF_AD (`AT+CRSM=176,28589,0,0,4`, the fourth byte's low
+  nibble). A SIM that doesn't say falls back to the country: 3 digits for E.212's 3-digit
+  countries (302, 310-316, 334, …), 2 elsewhere.
+- **The data APN, the IMS APN and the name** from Debian's provider database
+  (mobile-broadband-provider-info). Resellers list their host's network code too, often first and
+  with only an MMS APN, so the entry chosen is the one marked primary, else the first with a data
+  APN. An APN ending in `ims` is never used for data, and is used for IMS when an entry lists one:
+  Verizon's entry lists `vzwims` as an internet APN. The IMS APN is otherwise `ims` (GSMA IR.92).
+- **The home domain and the XCAP and BSF hosts** from the MCC and MNC, by 3GPP TS 23.003:
+  `ims.mncNNN.mccNNN.3gppnetwork.org`, `xcap.ims.mncNNN.mccNNN.pub.3gppnetwork.org`,
+  `bsf.mncNNN.mccNNN.pub.3gppnetwork.org`.
+- **Quirks** of carriers met: T-Mobile US's hosts, IMEI header and token, in one table entry.
+- **`/etc/titan/carrier.conf`** overrides any value, for every SIM or per `[MCCMNC]` section. A
+  commented example is in the overlay. It is for an MVNO whose APN differs from its host's, or a
+  carrier nothing above knows. `titan-net apn MCCMNC data|ims APN|default` edits it as root (the
+  file written beside and renamed over; an APN must be letters, digits, dots and hyphens).
+  `default` removes the value, and a section left empty goes with it.
+- **Phone Settings' APN page** shows what the phone uses for the SIM's network, from ModemManager's
+  SIM operator code:
+  - the carrier and its code;
+  - the data APN and the IMS APN, each with where it came from (database, standard, or set here),
+    or "none known".
+  - Its fields and Save change them for that network through `titan-net apn`, and Use defaults
+    removes both.
+  - A change is taken when the modem next starts.
+
+  The page used to show and set ModemManager's initial EPS bearer APN. The stack never takes its
+  APN from there: `titan-ims` and `titan-ltedata` write the modem's own APN table. So the page
+  showed a value not in use, and its Save did nothing that mattered.
+
+Checked against the real database: the US, UK, Germany, France, Canada, Australia and Japan
+all resolve to sensible data APNs. Before, Australia's 505-01 and Japan's 440-10 resolved to
+resellers. The status bar's name uses the same choice. With no data APN known, `titan-ims`'s APN
+table holds IMS and emergency only, and `titan-ltedata` says where to set one. Unit tests cover
+the length, the splitting, the choices and the overrides; `titan-ims`'s 67 tests still pass. No
+other carrier has been tried on the network yet.
+
+**What may still differ on another network, untested:**
+- an MVNO with its own APN on the host's code (it needs the SIM's GID1 or SPN to tell apart; the
+  override file for now);
+- carriers whose IMS needs more, such as Verizon's provisioning, or other feature tags;
+- the XCAP TLS cipher pinned to T-Mobile's choice (`XCAP_CIPHERS`), which the key derivation
+  needs to know;
+- MediaTek's IMS configuration commands, sent with Android's T-Mobile values.
+
 ## Status bar signal
 
 `titan-signal` (a service) follows ModemManager and writes 0 to 4 to `/run/titan-signal`; the panel reads it every 10 s
@@ -1300,7 +1438,8 @@ after a re-enable. Not registered shows 0 bars. Measured: -83 dBm gives 4.
 Enabling did not always register. With `titan-signal` running, 4 enables after a run that had failed gave: not registered in 25 s
 (`idle`, `CEREG: 2,0`, `CESQ` all empty), 16 s, 1 s, 2 s; with it stopped, 4 more gave 1-2 s. ModemManager logged `network forced PS
 detach` on the disable before the first failure. The sample is too small to blame the service, and earlier cycles without it were all
-2-3 s. Not understood.
+2-3 s. Not understood. Since 2026-11-27 `titan-net`'s registration watchdog cycles the modem when it happens
+in a call-ready phone and logs each case (see "Network switches").
 
 **Carrier name.** The modem names no network: `AT+COPS?` answers `310260` in all three formats (`AT+COPS=3,0` long, `3,1` short,
 `3,2` numeric), its own table (`AT+COPN`) has 35 entries without this code, the SIM has no service provider name, and
@@ -1433,26 +1572,20 @@ need the firmware disassembled, which this project does not do.
 
 ## Next steps
 
-1. Registration (see "Radio on with a valid SIM"), then the apps on a real
-   network. T-Mobile has no 3G, so voice needs IMS, whose channels are not
-   served yet. Outward facing: ask first.
-   Voice: the speech parameters are in (see "Speech"), but the modem's
-   speech DSP still returns silence in loopback, and its log cannot be
-   decoded (see "Modem debug data"); a real call would show whether the
-   DSP runs outside loopback. Needs a valid SIM; the first radio-on ended
-   in an LTE RRC assert (see "Radio on").
-2. The file service in Rust, as a daemon on `/dev/titan-modem`, on the
-   same RAM copy (or a persistent copy outside the partitions, if the
-   modem's writes should survive a reboot: the user's call).
-3. The modem's other channels: IPC (34), IMS (57/59/169), Wi-Fi offload
-   (171), the status channel, and what they need answered.
-4. SMS and voice (the apps are there, see "Phone apps"), and data through
-   ModemManager rather than `ltedata.py`. Each is outward facing: ask first.
-5. Later: the DHL log on the CCB (what `mdlogger` sends to start
-   logging; not decodable, see "Modem debug data"). The driver in tree
-   with MD1 as a power domain runs (kernel #124, 2026-11-10); the
-   exception handshake and the crash logger are untested on a real
-   crash.
+Registration, LTE data, VoLTE calls, SMS and MMS work (see "Mobile data" and "IMS"); calls carry their
+sound on the AP through `titan-ims`, so the modem's speech DSP isn't used. What is left (2026-11-27):
+
+1. On the phone: the registration watchdog and an image built with the service from the repo (see
+   "Network switches").
+2. Boot to service: measure each step from power-on to a call being possible (the modem's boot,
+   registration, the IMS registration, which once took 26 s) and cut the waits (`titan-ims` waits
+   120 s before a restart after a failure).
+3. The modem's NVRAM writes: it runs on a RAM copy, so they are lost at every stop. Keeping the files
+   it writes in a small store on the phone is the user's call (per-phone data).
+4. Crashes: after three in 10 minutes systemd stops restarting the modem and the phone silently has
+   no service. The exception handshake and the crash logger are untested on a real crash.
+5. Later: the DHL log on the CCB (what `mdlogger` sends to start logging; not decodable, see "Modem
+   debug data").
 
 ## Testing it
 
@@ -1514,12 +1647,46 @@ whose modem runs IMS. MediaTek's own stack (read as reference) brings up an APN 
    (`/run/titan-gnss-open.hold`), since titan-gnss-open otherwise runs only while an app
    asks; it is released when the session ends. Tested offline only.
 
-**Not done:** the radio isn't switched on from flight mode for the call (the PDN then fails and
-so does the modem's call); the position isn't updated during the call (only the INVITE carries
-it); MediaTek's emergency-mode commands (`AT+EMCS`, `AT+EMCI`, `AT+ECCTRL`) aren't sent, as
-their arguments are unknown; the modem isn't kept running without a SIM; and the lock screen
-has no emergency button. It has no PIN either (popping the bubble unlocks it), so nothing
-stands between anyone and the dialer today; a PIN must come with an emergency button.
+**The minimum for a locked phone, in airplane mode, or without a SIM (2026-11-27, built and
+checked offline, untested on a network):**
+- **The lock screen.** It has had a PIN or password since 2026-11-26, and until now offered no way
+  to call. Its entry pane has an **Emergency** button now (top right). It opens a keypad that calls
+  only emergency numbers (911, 112 and the network's list, the dialer's rule), then shows the
+  call's state with Speaker and Hang up, all without unlocking. The fingerprint doesn't unlock
+  while that call is being placed or is up. The call goes the dialer's way:
+  1. the radio on (below);
+  2. `titan-ims`'s service (`dial`, then its emergency procedure);
+  3. without the service, its emergency instance directly;
+  4. the modem's own call through ModemManager, with `titan-call-audio` for the sound.
+- **Airplane mode and no SIM.** `titan-net emergency on` turns the radio on for the call whatever
+  airplane mode says. It starts the modem service, and enables the modem if airplane mode
+  disabled it. With no SIM (ModemManager `failed`) or a SIM PIN (`locked`), it switches the radio
+  on by hand with `AT+EFUN=1`, Android's radio-on, so the modem can camp on a network for the
+  emergency procedure. Nothing is saved. `titan-net` keeps it on while the emergency instance
+  lives, which covers the call and its 5-minute callback window, while ModemManager has a call,
+  or for 3 minutes after it was asked. It then puts the radio back as the switches say: airplane
+  mode's radio off, and `EFUN=0` if it switched the radio on by hand. The dialer and the lock
+  screen both ask for it first, and wait up to 30 s before placing the call.
+- **A fix on the way:** since the session runs as its own user (2026-11-25), the dialer started
+  `titan-ims --emergency` without root, and nothing raised it, so the emergency instance couldn't
+  open the modem's channel and every call without the service fell through to the modem's own.
+  The emergency instance now restarts itself through sudo. Its sudoers rule allows exactly
+  `--emergency` and 2 to 8 digits (checked with `sudo -l`: other arguments are refused), and the
+  dialer passes the digits alone.
+
+Checked offline:
+- unit tests for the lock screen's number rule, its refusal of other numbers and its reading of
+  `titan-ims`'s events;
+- headless screenshots: PIN pane, Emergency, a refused 555, 911 typed (not called), Back;
+- `visudo` and `sudo -l` on the rule.
+
+The call itself, the radio switching from airplane mode and the no-SIM radio-on have not run:
+they are emergency signalling.
+
+**Still not done:** the position isn't updated during the call (only the INVITE carries it);
+MediaTek's emergency-mode commands (`AT+EMCS`, `AT+EMCI`, `AT+ECCTRL`) aren't sent, as their
+arguments are unknown; the lock screen without a secret has no Emergency button (popping the
+bubble unlocks, and the dialer is there).
 
 **Testing:** never by calling an emergency number. That is illegal in many places and takes a
 dispatcher away from a real call. Activating the `sos` PDN or an emergency registration is
@@ -1542,8 +1709,9 @@ screen off `titan-powerkey` turns the reports off (`AT+CEN=0`) and back on at
 screen on: they come with each new cell and woke the phone. Calling any of
 these numbers is still untested, as above.
 
-**To do before a release** (roadmap.md, "Community release"): the modem kept
-running without a SIM (a postmarketOS device lost emergency calls by
-disabling it), and an emergency call button reachable from the lock screen
-without unlocking.
+**To do before a release** (roadmap.md, "Community release"): done in the minimal form above
+(2026-11-27): an emergency call button reachable from the lock screen without unlocking, and the
+radio on for it with no SIM (the modem service keeps running without one, as `titan-net` starts it
+whenever calls are on; a postmarketOS device lost emergency calls by disabling it). Both are
+untested on a network.
 

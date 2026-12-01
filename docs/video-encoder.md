@@ -283,3 +283,27 @@ writer are right as they stand; the V4L2 encoder above keeps them.
 
 Hygiene: the vendor libraries and the decompiled output stay local; the
 docs describe register semantics in our own words.
+
+## The JPEG encoder (2026-11-27, built, not yet run)
+
+The VENC power domain also holds the hardware JPEG encoder (0x17030000, SPI 249, larb 4's
+`JPGENC_RDMA` and `JPGENC_BSDMA` ports, the `CLK_VENC_JPGENC` gate). `mt6771.dtsi` has had its
+node since the port began, disabled ("not tried yet"); it is the MT8183's, which mainline's
+`mtk-jpeg` drives (`mediatek,mtk-jpgenc`): a V4L2 memory-to-memory encoder that takes YUYV as it
+is (32 pixels across and 8 down, which every camera photo size meets: 4672x3504, 2336x1752,
+3264x2448, 1632x1224) as well as NV12 and NV21, with the quality, restart interval and EXIF
+controls. `CONFIG_VIDEO_MEDIATEK_JPEG=m` was already set.
+
+- The board's dts now enables it (`&venc_jpg { status = "okay"; }`); the compiled tree differs from
+  the one before in that status alone (checked by decompiling both).
+- `boot-6.12.118-ccism-jpeg.img` is `boot-6.12.118-ccism.img` with only that tree put in (the
+  same header, kernel, ramdisk and command line, checked byte for byte: the `ccism` image's tree
+  was the source's tree before the change, byte for byte).
+- The driver is three modules (`mtk_jpeg`, needing `mtk-jpeg-enc-hw` and `mtk-jpeg-dec-hw`), from
+  the modules build, for `/lib/modules/*/extra` and `depmod`, as the video encoder's.
+- GStreamer's `v4l2jpegenc` takes the device; the camera app encodes its photos with it when it
+  is there (the CPU's `jpegenc` otherwise, and again on the CPU if a hardware encode fails).
+
+To check on the phone (`out/jpeg-phone-test.sh`): the node and the driver bound, a 16 MP YUYV
+frame through `v4l2jpegenc` against `jpegenc` (time and a valid file), then a photo from the app;
+the suspend and the video encoder beside it (one power domain).

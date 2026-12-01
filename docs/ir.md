@@ -131,7 +131,7 @@ our encoder is our own code), so the database values mean the same thing:
 | RC6 (mode 0) | 36 kHz | leader 2666/889; Manchester 444 µs, "1" = mark then space; start, mode 000, double-length toggle, 8 address, 8 command bits |
 | raw | as given | timings exactly as given |
 
-RC5/RC6 toggle bits alternate between presses (state in `/run/titan-ir.toggle`).
+RC5/RC6 toggle bits alternate between presses (state in `/run/titan/ir.toggle`).
 
 ## Unmodified timings and long signals
 
@@ -159,7 +159,7 @@ through one engine (`src/stream.rs`):
   receivers see separate frames.
 - `-p` prints `N/TOTAL label` as each code starts.
 - **Halt**: Ctrl-C, SIGTERM or `titan-ir stop` (signals the PID in
-  `/run/titan-ir.pid`). Sending stops after the current ~0.5 s write and the
+  `/run/titan/ir.pid`). Sending stops after the current ~0.5 s write and the
   driver turns the PWM off. Verified: a full TV-B-Gone run stopped 3 s in,
   after code 22 of 102.
 

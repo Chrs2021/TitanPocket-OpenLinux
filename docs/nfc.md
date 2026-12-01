@@ -2,10 +2,11 @@
 
 Status (2026-10-12): the controller initializes and reports its identity;
 NDEF read works for NFC Forum Type 2 / Type 4 / Type 5 tags, NDEF write for
-Type 2 (NTAG / MIFARE Ultralight), and dumps MIFARE Classic cards with a key
-dictionary (`classic-dump`). A GTK app
-and a terminal UI (`titan-nfc tui`) drive it. **Needs on-device testing with
-real tags.**
+Type 2 (NTAG / MIFARE Ultralight), and the phone can act as a Type 4 tag
+holding a URL (`emulate-url`). The NFC app (the NFC app, Rust, in the app
+drawer) and a terminal UI (`titan-nfc tui`) drive it. MIFARE Classic dumping
+(`classic-dump`, below) is gone from titan-nfc: the Flipper does that.
+**Needs on-device testing with real tags.**
 
 ## Hardware and driver
 
@@ -195,6 +196,123 @@ access, which a sealed NFCC like this one doesn't give. And the NFC frame is
 only the doorbell: the transfer is still AWDL + Apple-ID identity + the
 Apple-only UI. The reachable equivalent is the URL→vCard tap above.
 
+## The controller's NFC mode (2026-11-21)
+
+On 2026-11-21 every `RF_DISCOVER` was rejected (`41 03 01 01`), reader polling
+included, although `titan-nfc poll` had read a card on 6.12 on 2026-11-03.
+The controller was otherwise healthy (NCI 2.0, the reset notifications, factory
+RF configuration CRC `A5 5E`), the 26 MHz buffer came on with the device
+(`DCXO_CW00` 0x4E1D -> 0x4F1D), and a configuration reset (`CORE_RESET` type 0)
+changed nothing. ST's **`PROP_NFC_MODE_SET` on** (`2F 02 02 02 01`, which ST's
+Android stack sends at every start and miromraz/stnfc documents as the radio's
+enable) fixed it: the controller answered `4F 02 01 00`, reset itself
+(`CORE_RESET_NTF` trigger `A0`), and discovery was accepted. The last byte of
+`CORE_RESET_NTF`'s manufacturer information went from `00` to `01`, and it
+stays `01` across a hardware reset and power-off: the NFC mode is kept by the
+controller. What turned it off is not known. `titan-nfc` (and titan-nfc-emu) now check
+that byte after every reset and send the command when it reads `00`
+(`nci::st_nfc_mode_off`); checked by switching the mode off
+(`2F 02 02 02 00`): `titan-nfc poll` turned it back on and discovery was
+accepted.
+
+## Listen mode beyond ISO-DEP (2026-11-21)
+
+Measured with a Flipper Zero as the reader (NFC, Read), the phone listening on
+NFC-A with a 4-byte synthetic UID:
+
+- **UID**: `LA_NFCID1` is honoured. The Flipper read "ISO14443-3A, UID
+  04 11 22 33" (the default is a random UID, `LA_NFCID1 = 08 00 00 00`).
+- **Discovery map**: any entry for protocol `0x80` (MIFARE Classic) is rejected
+  in listen mode too (status `01`), whichever interface it names. Type 2
+  (`0x02`) in listen mode is accepted on the Frame interface and on the
+  proprietary interface `0x90`.
+- **With ISO-DEP in the map as well**, nothing after anticollision reached the
+  host (21 field events, no activation): the controller answers the
+  anticollision itself and keeps the rest.
+- **Type 2 alone** (Frame or `0x90`): the controller activates to the host
+  (`61 05 .. 81 01|90 02 80 ...`: listen, NFC-A passive, protocol T2T) and
+  forwards the reader's first frame, the Flipper's `30 00` (READ page 0)
+  with status `00`, 1-6 ms after activation. Unanswered, it is followed by
+  `RF_DEACTIVATE_NTF` (sleep) about 4 ms later. So host Type 2 emulation has
+  its frames; an answer must come within a few ms.
+- **SAK**: `LA_SEL_INFO 0x08` is accepted but does not put `SAK 0x08` on the
+  air: the Flipper saw an unknown 3A card, not a Classic one, and sent
+  Ultralight commands, not `AUTH`. A Classic reader decides on the SAK, so
+  without a way to set it, no Classic authentication arrives to answer.
+  Beyond that, Crypto1 encrypts the parity bits and the card's nonce goes out
+  without a CRC, which the Frame interface computes itself; neither was
+  reachable to test.
+- **Secure elements**: with NFC mode on, `NFCEE_DISCOVER` lists three, all
+  disabled: `0x81` and `0x83`, UICCs (the two SIM slots over SWP; their TLV
+  `03`, value `02`), and `0x10`, the controller's own **NDEF-NFCEE**: a Type 4
+  NDEF tag kept inside the controller (protocol APDU, TLV type `04`, value
+  `00 20 00 00 3B 01`). AOSP's NFC stack (`packages/modules/Nfc`,
+  `libnfc-nci/src/nfa/ee/nfa_ee_act.cc`) names TLV `04` `NFCEE_TYPE_NDEF`
+  ("supports NDEF storage") and routes the NDEF-NFCEE at `0x10` by default
+  (`DEFAULT_NDEF_NFCEE_ROUTE`); it enables it, then reads and writes the tag
+  with APDUs (select the NDEF application, the CC file `E103`, the NDEF file
+  `E104`; `nfa/ndefnfcee/t4t/`). The TLV's value isn't parsed there; its `3B`
+  matches AOSP's power-state mask for that tag (switched on and off, screen
+  on locked, screen off) but that reading is unconfirmed. (With the mode off
+  `NFCEE_DISCOVER` answered `SEMANTIC_ERROR`.) Phones that
+  emulate MIFARE Classic do it this way: a SIM or eSE with a Classic applet
+  supplies the UID, ATQA and SAK and runs the card over SWP, so it would need
+  such a SIM; none was tried.
+
+## Security keys (2026-11-24)
+
+Browsers on Linux talk to FIDO security keys (passkeys, two-factor keys) over USB HID only
+(Chromium; our WebKitGTK apps through their own WebAuthn layer), not over NFC. `titan-nfc fido-bridge` (`src/fido.rs`, run by `titan-fido-nfc.service`) fills
+that gap. It creates a virtual FIDO HID device through `/dev/uhid` (usage page 0xF1D0, 64-byte
+reports; USB IDs 1209:0001, pid.codes' private-use pair), and relays what the browser sends it
+to a key held against the phone's back:
+
+- CTAPHID_CBOR (CTAP 2) goes as NFCCTAP_MSG APDUs (`80 10`), chained in 255-byte blocks; `61xx`
+  answers are collected with GET RESPONSE; `9100` (the key still working) with
+  NFCCTAP_GETRESPONSE, a keepalive "processing" to the browser each time.
+- CTAPHID_MSG (CTAP 1 / U2F) goes as the same APDU in short form. A key without CTAP 2
+  (NFCCTAP_MSG refused with 6D00) gets "invalid command" back for CTAP 2 requests, so the
+  browser falls back to U2F. The applet's version string doesn't decide it: a YubiKey 5 says
+  "U2F_V2" and speaks CTAP 2.
+- INIT, PING, WINK, LOCK and CANCEL are answered by the bridge itself.
+
+Before each request the FIDO applet is selected (AID `A0 00 00 06 47 2F 00 01`); a card without
+it (a bank or transit card) is ignored and polling goes on. While no key is in the field the
+browser gets a keepalive "touch needed" every 100 ms, so its prompt stays up. A request waits
+60 s for a key, a U2F one 0.4 s (U2F expects "presence needed" and asks again). A key that
+leaves mid-request is waited for and the request sent again.
+
+**Power.** The NFC controller is opened when a request comes and closed after 5 idle seconds;
+the driver powers it down while closed. The bridge itself runs only when needed (2026-11-24): it
+exits 30 s after its last request, taking its virtual key with it, and isn't started at boot.
+`titan-fido-nfc.path` starts it again when `/run/titan-fido-nfc/wake` is written (the directory
+`root:browser 0770`, from `tmpfiles.d/titan-fido-nfc.conf`); titan-webauthn writes it when a site
+asks for a passkey and waits up to 1.5 s for the virtual key. Checked on the phone: with the
+bridge off, no hidraw device; a write to the wake file started it and the device appeared within
+2 s; it logged "idle 30 s, exiting until needed" 30 s after starting (19:35:13 to 19:35:43). A
+browser that doesn't write the wake file (Chromium) finds no NFC key until something else has
+started the bridge. The driver lets one program at a time have the controller: during a request the NFC
+app gets `EBUSY`, and the bridge waits while another program has it.
+
+**Security.** The key does all the cryptography and its own user checks; the browser hashes the
+site into each request (the origin check), as with a USB key. The bridge only relays bytes: it
+keeps nothing and logs only what kind of thing happened, never request or answer contents.
+Only the browser group can open the device: `70-titan-fido.rules` gives FIDO hidraw nodes
+(`ID_SECURITY_TOKEN=1`, from systemd's `60-fido-id.rules`) to the `browser` group, for USB keys
+as well. The service runs with no capabilities, no network, a read-only system, and only
+`/dev/uhid` and `/dev/st21nfc` in its device list.
+
+**Tested** (on the phone, 2026-11-24, no key yet): the device appears as `/dev/hidraw0`,
+`root:browser 0660`, `ID_FIDO_TOKEN=1`. A script playing the browser got INIT (channel 1,
+capabilities WINK and CBOR) and PING answers. Its getInfo opened the controller and drew 11
+keepalives in 1.5 s (status 2, touch needed). CANCEL answered `0x2D` (keepalive cancel), and
+the controller closed again 5 s after the last request. Unit tests cover the HID framing,
+chaining, GET RESPONSE, NFCCTAP_GETRESPONSE, cancel and the U2F conversion.
+**With a real key** (2026-11-24): a YubiKey over NFC registered and signed in on webauthn.io,
+through our WebKitGTK WebAuthn layer. Its FIDO applet answers SELECT with "U2F_V2" yet speaks
+CTAP 2, so the bridge always tries NFCCTAP_MSG and answers "invalid command" only when the key
+refuses it (6D00). Not tried in Chromium.
+
 ## Not done
 
 - **MIFARE Classic on-device test.** `classic-dump` is in the active binary
@@ -208,6 +326,5 @@ Apple-only UI. The reachable equivalent is the URL→vCard tap above.
 - NDEF **write** for Type 4 and Type 5.
 - Card emulation **write** (a reader updating our NDEF) and emulating Type 2
   or other tag types; peer-to-peer (NFC-DEP; iOS never supported it).
-- A "tap to share" UI on top of `emulate-url` (serve a file over Wi-Fi and
-  emulate its URL).
-- A graphical (GTK) app — the TUI is the testing front end for now.
+- Sharing a file: serve it over Wi-Fi and share its URL (the app's Share
+  mode takes any URL already).

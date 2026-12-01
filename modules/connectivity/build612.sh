@@ -41,9 +41,11 @@ mk() {
 		KCFLAGS="$CFLAGS612" "$@"
 }
 
-# build.sh builds no modules, so there is no Module.symvers; everything
-# these modules use is built in, which vmlinux.symvers lists.
-cp "$O/vmlinux.symvers" "$O/Module.symvers"
+# Everything these modules use is built in, which vmlinux.symvers lists: it
+# stands in for Module.symvers when the kernel's modules weren't built (build.sh
+# build alone). After build.sh modules the full one stays: copying over it
+# left the camera and video encoder without the media core's symbols.
+[ -s "$O/Module.symvers" ] || cp "$O/vmlinux.symvers" "$O/Module.symvers"
 # and no scripts/module.lds, which linking a module needs
 [ -f "$O/scripts/module.lds" ] || make -C "$KDIR" O="$O" modules_prepare
 
