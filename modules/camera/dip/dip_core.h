@@ -50,6 +50,7 @@
 
 #define DMA_EN_IMGI	BIT(0)
 #define DMA_EN_IMG3O	BIT(13)
+#define DMA_EN_DEPI	BIT(8)		/* LSC2's table */
 #define DMA_EN_IMG2O	BIT(11)
 
 /* DMA ports: base +0, offset +8, xsize +0x10, ysize +0x14, stride +0x18 */
@@ -73,6 +74,7 @@ static const u32 dip_smx_size[4] = { 0x9c4008, 0x3e8008, 0x3e8008, 0x1f4008 };
 
 #define DIP_OBC2	0x11c0		/* OFFST0-3, GAIN0-3: as pass 1's OBC */
 #define RGB_EN_OBC2	BIT(11)
+#define RGB_EN_LSC2	BIT(15)
 #define DIP_PGN		0x1440		/* SATU 2, GAIN 2, OFST 2 */
 #define DIP_G2G		0x2080		/* CCM */
 #define DIP_GGM		0x2180		/* 192 LUT words */
@@ -106,20 +108,48 @@ static const u32 g2c_regs[6] __maybe_unused = {
 	DIP_C11(256) | DIP_C11(-214) << 16, DIP_C11(-42),
 };
 
-static const struct dip_tuning {
+/*
+ * Per-sensor tuning, index 0 rear OV16880, 1 front OV8865: the built-in
+ * neutral values (dip_tuning.h) until the driver loads the phone's own from
+ * a tuning file (titan_camera.c, dip_tuning_load).
+ */
+struct dip_tuning {
 	const u32 *udm, *ccm, *ggm;
 	const u32 (*nbc)[2], (*seee)[2];
 	int nnbc, nseee;
-} dip_tuning[2] __maybe_unused = {
-	{ ov16880_udm, ov16880_ccm, ov16880_ggm, ov16880_nbc, ov16880_seee,
-	  ARRAY_SIZE(ov16880_nbc), ARRAY_SIZE(ov16880_seee) },
-	{ ov8865_udm, ov8865_ccm, ov8865_ggm, ov8865_nbc, ov8865_seee,
-	  ARRAY_SIZE(ov8865_nbc), ARRAY_SIZE(ov8865_seee) },
+	/* by ISO, noise reduction and sharpening: the steps (ascending), and each
+	 * module's registers with their values a row per step (none: the one set above) */
+	const u32 *isos;
+	int nisos;
+	struct dip_iso_set {
+		const u32 *regs;
+		const u32 *vals;
+		int nregs, nsteps;
+	} nbc_iso, seee_iso;
 };
+
+#define DIP_TUNING_NEUTRAL { dip_neutral_udm, dip_neutral_ccm, dip_neutral_ggm }
+static struct dip_tuning dip_tuning[2] __maybe_unused = { DIP_TUNING_NEUTRAL, DIP_TUNING_NEUTRAL };
+
+/* an ISO's row of a set: the nearest step, as ratios (the geometric middle
+ * between two steps); NULL when the set has none */
+static inline const u32 *dip_iso_row(const struct dip_tuning *t, const struct dip_iso_set *set,
+				     u32 iso)
+{
+	int k = 0;
+
+	if (!iso || !set->nsteps || !set->nregs)
+		return NULL;
+	while (k + 1 < set->nsteps && k + 1 < t->nisos &&
+	       (u64)iso * iso > (u64)t->isos[k] * t->isos[k + 1])
+		k++;
+	return set->vals + k * set->nregs;
+}
 
 /* modules with their own tile words, so their own tile lists */
 #define DIP_MOD_NBC	BIT(0)		/* noise reduction (ANR) */
 #define DIP_MOD_SEEE	BIT(1)		/* edge enhancement (EE, sharpening) */
+#define DIP_MOD_LSC2	BIT(2)		/* lens shading (LSC2, its table through DEPI) */
 
 /* built-in tile lists (dip_tdr.h): width, height, input stride, OBC2, DIP_MOD_*,
  * and the CRZ output size (0: none, the frame's own size out of IMG3O) */
@@ -156,6 +186,30 @@ static const struct dip_tdr_entry {
 	DIP_TC(2336, 1752, 2928, 1, 1, 960, 720, tdr_2336x1752_obc2_nbc_crz960x720),
 	DIP_TC(2336, 1752, 2928, 1, 2, 960, 720, tdr_2336x1752_obc2_seee_crz960x720),
 	DIP_TC(2336, 1752, 2928, 1, 3, 960, 720, tdr_2336x1752_obc2_nbc_seee_crz960x720),
+	DIP_T(1632, 1224, 2048, 1, 4, tdr_1632x1224_obc2_lsc),
+	DIP_T(1632, 1224, 2048, 1, 5, tdr_1632x1224_obc2_nbc_lsc),
+	DIP_T(1632, 1224, 2048, 1, 6, tdr_1632x1224_obc2_seee_lsc),
+	DIP_T(1632, 1224, 2048, 1, 7, tdr_1632x1224_obc2_nbc_seee_lsc),
+	DIP_T(2336, 1752, 2928, 1, 4, tdr_2336x1752_obc2_lsc),
+	DIP_T(2336, 1752, 2928, 1, 5, tdr_2336x1752_obc2_nbc_lsc),
+	DIP_T(2336, 1752, 2928, 1, 6, tdr_2336x1752_obc2_seee_lsc),
+	DIP_T(2336, 1752, 2928, 1, 7, tdr_2336x1752_obc2_nbc_seee_lsc),
+	DIP_T(3264, 2448, 4080, 1, 4, tdr_3264x2448_obc2_lsc),
+	DIP_T(3264, 2448, 4080, 1, 5, tdr_3264x2448_obc2_nbc_lsc),
+	DIP_T(3264, 2448, 4080, 1, 6, tdr_3264x2448_obc2_seee_lsc),
+	DIP_T(3264, 2448, 4080, 1, 7, tdr_3264x2448_obc2_nbc_seee_lsc),
+	DIP_T(4672, 3504, 5840, 1, 4, tdr_4672x3504_obc2_lsc),
+	DIP_T(4672, 3504, 5840, 1, 5, tdr_4672x3504_obc2_nbc_lsc),
+	DIP_T(4672, 3504, 5840, 1, 6, tdr_4672x3504_obc2_seee_lsc),
+	DIP_T(4672, 3504, 5840, 1, 7, tdr_4672x3504_obc2_nbc_seee_lsc),
+	DIP_TC(1632, 1224, 2048, 1, 4, 816, 612, tdr_1632x1224_obc2_lsc_crz816x612),
+	DIP_TC(1632, 1224, 2048, 1, 5, 816, 612, tdr_1632x1224_obc2_nbc_lsc_crz816x612),
+	DIP_TC(1632, 1224, 2048, 1, 6, 816, 612, tdr_1632x1224_obc2_seee_lsc_crz816x612),
+	DIP_TC(1632, 1224, 2048, 1, 7, 816, 612, tdr_1632x1224_obc2_nbc_seee_lsc_crz816x612),
+	DIP_TC(2336, 1752, 2928, 1, 4, 960, 720, tdr_2336x1752_obc2_lsc_crz960x720),
+	DIP_TC(2336, 1752, 2928, 1, 5, 960, 720, tdr_2336x1752_obc2_nbc_lsc_crz960x720),
+	DIP_TC(2336, 1752, 2928, 1, 6, 960, 720, tdr_2336x1752_obc2_seee_lsc_crz960x720),
+	DIP_TC(2336, 1752, 2928, 1, 7, 960, 720, tdr_2336x1752_obc2_nbc_seee_lsc_crz960x720),
 #undef DIP_TC
 #undef DIP_T
 };
@@ -177,7 +231,11 @@ struct dip_job {
 	int black;			/* RAW10 black level for OBC2, < 0: none */
 	u32 wb[3];			/* PGN white-balance gains R, G, B; 512 = 1x */
 	bool nbc;			/* noise reduction (NBC/ANR) */
+	u32 nbc_iso, seee_iso;		/* the frame's ISO (100 x its gain) for NBC's and SEEE's
+					 * step; 0: their one set */
 	bool seee;			/* edge enhancement (SEEE's EE, sharpening) */
+	u32 lsc_mva;			/* lens shading: its table (DIP_LSC_TABLE bytes), 0: off */
+	u32 lsc_ratio;			/* its strength, 0-32 (32: the table as it is) */
 	int out_w, out_h;		/* CRZ: resize to this out of IMG2O (0: IMG3O, full size) */
 	bool split;			/* one DIP start per tile (dip_run) */
 	/* split: each tile's slot = its first `keep` words (0: all), then `pad`
@@ -212,7 +270,8 @@ static inline u32 dip_crz_step(u32 in, u32 out)
 
 static inline int dip_mods(const struct dip_job *j)
 {
-	return (j->nbc ? DIP_MOD_NBC : 0) | (j->seee ? DIP_MOD_SEEE : 0);
+	return (j->nbc ? DIP_MOD_NBC : 0) | (j->seee ? DIP_MOD_SEEE : 0) |
+	       (j->lsc_mva ? DIP_MOD_LSC2 : 0);
 }
 
 static inline void dip_w(void __iomem *dip, u32 off, u32 val)
@@ -291,6 +350,51 @@ static inline int dip_split_layout(const struct dip_job *j, const u32 *src, int 
 }
 
 /*
+ * Lens shading (LSC2, RGB_EN 15, the HAL's ISP_MGR_LSC2::putBuf and apply).
+ * The table is MediaTek's coefficient table, 96 bytes a block (4 channels),
+ * 16 x 16 blocks, one row of blocks after the other, read by the DEPI port
+ * (DMA_EN 8; the HAL's log calls it IMGCI). The blocks are in Bayer-quad units
+ * (half the pixels); the last one takes the remainder (ILscTbl::makeConfig):
+ * 1168 x 876 quads at 2336x1752 are 15 blocks of 73 x 54 and a last of 73 x 66.
+ * CTL2/CTL3: the block's width/height in 12:0, blocks - 1 in 17:13; LBLOCK:
+ * the last block's height in 12:0, width in 28:16; RATIO (and 0x1360): the
+ * strength, 32 = the table as it is, in every byte (one a Bayer channel).
+ */
+#define DIP_LSC2	0x1340
+#define DIP_DEPI	0x650
+#define DIP_LSC_GRID	16		/* blocks a side */
+#define DIP_LSC_BLOCK	96		/* table bytes a block */
+#define DIP_LSC_ROW	(DIP_LSC_GRID * DIP_LSC_BLOCK)
+#define DIP_LSC_TABLE	(DIP_LSC_GRID * DIP_LSC_ROW)
+
+static inline void dip_lsc2(void __iomem *dip, const struct dip_job *j)
+{
+	u32 n = DIP_LSC_GRID - 1;
+	u32 bw = j->width / 2 / DIP_LSC_GRID, bh = j->height / 2 / DIP_LSC_GRID;
+	u32 lw = j->width / 2 - n * bw, lh = j->height / 2 - n * bh;
+	u32 r = min_t(u32, j->lsc_ratio, 32) * 0x01010101;
+
+	dip_w(dip, DIP_LSC2 + 0x00, 0x30400000);	/* CTL1, the HAL's constant */
+	dip_w(dip, DIP_LSC2 + 0x04, bw | n << 13);
+	dip_w(dip, DIP_LSC2 + 0x08, bh | n << 13);
+	dip_w(dip, DIP_LSC2 + 0x0c, lh | lw << 16);
+	dip_w(dip, DIP_LSC2 + 0x10, r);
+	dip_w(dip, DIP_LSC2 + 0x1c, 0);
+	dip_w(dip, DIP_LSC2 + 0x20, r);
+	/* DEPI as the HAL writes it: XSIZE a row's bytes, YSIZE the rows (both
+	 * without the usual - 1: the buffer has room for one more of each) */
+	dip_w(dip, DIP_DEPI + 0x00, j->lsc_mva);
+	dip_w(dip, DIP_DEPI + 0x08, 0);
+	dip_w(dip, DIP_DEPI + 0x10, DIP_LSC_ROW);
+	dip_w(dip, DIP_DEPI + 0x14, DIP_LSC_GRID);
+	dip_w(dip, DIP_DEPI + 0x18, DIP_LSC_ROW);
+	/* its FIFO (PhyDipDrvImp::loadInitSetting) */
+	dip_w(dip, DIP_DEPI + 0x1c, 0x80000020);
+	dip_w(dip, DIP_DEPI + 0x20, 0x00200020);
+	dip_w(dip, DIP_DEPI + 0x24, 0x000a000a);
+}
+
+/*
  * Program the DIP for one frame and start it (CQ thread 0, an all-NOP
  * descriptor; every register is written directly). Returns 0, or -EINVAL
  * when no built-in tile list matches. dip_wait() then polls for the end;
@@ -302,6 +406,7 @@ static inline int dip_program(void __iomem *dip, const struct dip_job *j)
 	const struct dip_tdr_entry *tdr;
 	u32 *desc = j->desc_vaddr;
 	u32 *w = j->tdr_vaddr;
+	const u32 *v;
 	int i, words = 0;
 
 	tdr = dip_find_tdr_out(j->width, j->height, j->stride, j->black >= 0, dip_mods(j),
@@ -324,7 +429,8 @@ static inline int dip_program(void __iomem *dip, const struct dip_job *j)
 	dip_w(dip, DIP_TDR_TILE, 0);
 	/* CRZ out of IMG2O: IMG3O's TCM bit (13) off, IMG2O's (11) on, as the HAL's */
 	dip_w(dip, DIP_TDR_TCM, j->probe ? j->tcm0 :
-	      j->out_w ? (DIP_TCM0 & ~BIT(13)) | BIT(11) : DIP_TCM0);
+	      (j->out_w ? (DIP_TCM0 & ~BIT(13)) | BIT(11) : DIP_TCM0) |
+	      (j->lsc_mva ? BIT(21) : 0));	/* LSC2: its 4 tile words, after UDM's */
 	/* NBC: TCM2 bit 13, its tile word (NBC_TILE_EDGE) to ANR_CON1 19:16;
 	 * SEEE: bit 12 (configPipe's module -> TCM map, docs/camera.md) */
 	dip_w(dip, DIP_TDR_TCM2, j->tcm2 ? j->tcm2 :
@@ -343,7 +449,10 @@ static inline int dip_program(void __iomem *dip, const struct dip_job *j)
 	dip_w(dip, DIP_YUV_EN, DIP_YUV_YUYV | (j->nbc ? BIT(5) : 0) | (j->seee ? BIT(8) : 0) |
 	      (j->out_w ? BIT(17) : 0));
 	dip_w(dip, DIP_YUV2_EN, 0);
-	dip_w(dip, DIP_RGB_EN, DIP_RGB_YUYV | (j->black >= 0 ? RGB_EN_OBC2 : 0));
+	dip_w(dip, DIP_RGB_EN, DIP_RGB_YUYV | (j->black >= 0 ? RGB_EN_OBC2 : 0) |
+	      (j->lsc_mva ? RGB_EN_LSC2 : 0));
+	if (j->lsc_mva)
+		dip_lsc2(dip, j);
 	if (j->black >= 0) {
 		for (i = 0; i < 4; i++) {
 			dip_w(dip, DIP_OBC2 + 4 * i, -4 * j->black & 0x1fff);
@@ -376,11 +485,20 @@ static inline int dip_program(void __iomem *dip, const struct dip_job *j)
 	if (j->nbc)			/* the whole NBC block, as the HAL's queue loads it (0x3300-0x37e4) */
 		for (i = 0x3300; i < 0x37e8; i += 4)
 			dip_w(dip, i, i < 0x3700 ? j->nbc_lut : 0);
-	if (j->nbc)			/* noise reduction (NBC/ANR), per-sensor tuning */
+	if (j->nbc && (v = dip_iso_row(t, &t->nbc_iso, j->nbc_iso))) {	/* for this ISO */
+		for (i = 0; i < t->nbc_iso.nregs; i++)
+			dip_w(dip, t->nbc_iso.regs[i], t->nbc_iso.regs[i] == 0x3700 ?
+			      v[i] & ~j->nbc_con1_clr : v[i]);
+	} else if (j->nbc) {		/* noise reduction (NBC/ANR), per-sensor tuning */
 		for (i = 0; i < t->nnbc; i++)
 			dip_w(dip, t->nbc[i][0], t->nbc[i][0] == 0x3700 ?
 			      t->nbc[i][1] & ~j->nbc_con1_clr : t->nbc[i][1]);
-	if (j->seee)			/* edge enhancement: SEEE_CTRL 0x46c4 (EE 2) to 0x473c */
+	}
+	/* edge enhancement: SEEE_CTRL 0x46c4 (EE 2) to 0x473c, for this ISO or the one set */
+	if (j->seee && (v = dip_iso_row(t, &t->seee_iso, j->seee_iso)))
+		for (i = 0; i < t->seee_iso.nregs; i++)
+			dip_w(dip, t->seee_iso.regs[i], v[i]);
+	else if (j->seee)
 		for (i = 0; i < t->nseee; i++)
 			dip_w(dip, t->seee[i][0], t->seee[i][1]);
 
@@ -409,7 +527,7 @@ static inline int dip_program(void __iomem *dip, const struct dip_job *j)
 		dip_w(dip, DIP_IMG2O + 0x14, j->out_h - 1);
 		dip_w(dip, DIP_IMG2O + 0x18, (j->out_w * 2) | DIP_IMG3O_BUS);
 		dip_w(dip, DIP_IMG2O + 0x28, 0);	/* crop */
-		dip_w(dip, DIP_DMA_EN, DMA_EN_IMGI | DMA_EN_IMG2O);
+		dip_w(dip, DIP_DMA_EN, DMA_EN_IMGI | DMA_EN_IMG2O | (j->lsc_mva ? DMA_EN_DEPI : 0));
 	} else {
 		dip_w(dip, DIP_IMG3O + 0x00, j->out_mva);
 		dip_w(dip, DIP_IMG3O + 0x08, 0);
@@ -417,7 +535,7 @@ static inline int dip_program(void __iomem *dip, const struct dip_job *j)
 		dip_w(dip, DIP_IMG3O + 0x14, j->height - 1);
 		dip_w(dip, DIP_IMG3O + 0x18, (j->width * 2) | DIP_IMG3O_BUS);
 		dip_w(dip, DIP_IMG3O + 0x28, 0);		/* crop */
-		dip_w(dip, DIP_DMA_EN, DMA_EN_IMGI | DMA_EN_IMG3O);
+		dip_w(dip, DIP_DMA_EN, DMA_EN_IMGI | DMA_EN_IMG3O | (j->lsc_mva ? DMA_EN_DEPI : 0));
 	}
 	if (j->smx_mva) {
 		u32 a = j->smx_mva;

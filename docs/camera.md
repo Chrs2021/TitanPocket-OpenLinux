@@ -24,7 +24,8 @@ work.
 - The rear camera's full 4672×3504 mode runs in 2-pixel mode (photos
   4668×3504, 16 MP).
 - Not yet: video
-  recording, the rest of MediaTek's hardware ISP.
+  recording, the rest of MediaTek's hardware ISP (lens shading is built and
+  waiting for its first run: "Lens shading" below).
 
 ## Plan: an open V4L2 stack
 
@@ -834,27 +835,21 @@ insmod titan_dip.ko width=2336 height=1752 stride=2928 sensor=0 wb=602,512,1102
 insmod titan_dip.ko width=4672 height=3504 stride=5840 sensor=0 black=64 wb=678,512,879
 ```
 
-- **Per-sensor tuning** (`sensor=0` rear, `1` front) is in
-  `modules/camera/dip/dip_tuning.h`, generated from the stock tables:
-  UDM (`ov16880mipiraw_UDM_0040`, `ov8865mipiraw_UDM_0080`), the first
-  CCM of `..._CCM_0000`/`..._CCM_0001` (capture library), and
-  `..._GMA_0001`; noise reduction (NBC) from the stock `ISP_MGR_NBC::apply`
-  run in emulation. Generated values stay local like the other
-  vendor-derived tables: the repository's `dip_tuning.h` is a placeholder
-  with neutral values (identity colour matrix, straight gamma, no noise
-  reduction), so the drivers build and run untuned. **Generate the real
-  one from your own phone's libraries** (2026-10-29):
-
-  ```sh
-  modules/camera/tools/gen-dip-tuning.py --vendor VENDOR/lib64 --system SYSTEM/lib64
-  ```
-
-  `VENDOR/lib64` and `SYSTEM/lib64` are the vendor and system partitions'
-  library folders from your phone's firmware. The demosaic, colour and
-  gamma tables are read straight from the libraries' symbols; noise
-  reduction needs Unicorn (`pip install unicorn`), or `--no-nbc` leaves it
-  out (the driver keeps it off by default). Checked: it reproduces every
-  table the driver was tuned with.
+- **Per-sensor tuning** (`sensor=0` rear, `1` front): UDM
+  (`ov16880mipiraw_UDM_0040`, `ov8865mipiraw_UDM_0080`), the first CCM of
+  `..._CCM_0000`/`..._CCM_0001` (capture library), `..._GMA_0001`, and the
+  noise reduction (NBC) and sharpening (SEEE) registers the stock ISP
+  managers write. These are MediaTek's and the sensor vendors' tables, so
+  they aren't in the repository: `modules/camera/dip/dip_tuning.h` holds
+  neutral values (identity colour matrix, straight gamma, no noise
+  reduction or sharpening), and since 2026-11-30 titan_camera loads each
+  phone's own from `/lib/firmware/titan/dip-<sensor>.bin`, which
+  `titan-vendor-files` makes from the phone's vendor partition at first
+  boot ("The tuning as a file the phone makes", below). The titan_dip test
+  module uses the neutral values. `modules/camera/tools/gen-dip-tuning.py`
+  makes the same files by running the stock HAL in emulation (Unicorn;
+  `--vendor VENDOR/lib64 --system SYSTEM/lib64 -o DIR`), the reference the
+  phone's tool is checked against.
 - **OBC2** (`black=`): pass 2's black level, laid out like pass 1's OBC
   (offsets 0x11c0, gains 0x11d0, `RGB_EN` bit 11). It lets raw CAMSV
   frames in, which matters for 4672×3504: CAM A's pass 1 can't take it yet
@@ -1303,12 +1298,50 @@ costs 14.1 ms instead of 12.1 (rear 2336x1752), 7.1 instead of 6.1 (front
 SMX isn't needed: its crops work at tile rows (`TRU`/`TRD`, `TILE_YSIZE`)
 and these tiles are full height; the 41 MB area is no longer allocated
 (`nr_smx` for experiments). Left for later: the LUT (needs the HAL's
-per-frame table generation), the LTM and SL2 links, and per-ISO tables
-(the driver uses one mid-ISO table). A stalled DIP recovers on the next
+per-frame table generation) and the LTM and SL2 links; per-ISO tables came
+on 2026-11-27 (below). A stalled DIP recovers on the next
 frame's programming and the kernel's stall report is safe; only userspace
 reads of a stalled DIP hung the phone. Experiment parameters: `dip_dbg`
 (debug port after good frames too), `nr_lut`, `dip_keep`/`dip_pad`/`dip_padval`,
 `dip_tcm2`.
+
+**Noise reduction and sharpening by ISO (2026-11-27, built, not yet run).** The one set the
+driver used was the middle of the twenty stock ANR tables, `NBC_ANR_0090`,
+which is the tuning's ISO 4000 level: far stronger than the sensors' gain
+(1x-15.5x, ISO 100-1550) calls for, so low-ISO frames lost detail. The
+tuning's ISO levels are in the ISP NVRAM (`impGetDefaultData` type 0, a
+count at 0x108 and the values after it, which `Paramctrl::map_ISO_index2value`
+reads): 100, 200, 400, 800, 1200, 1600, 2000 ... 12800, one ANR table each (the
+Scene_Preview library's twenty, in order). Between levels the HAL blends the
+two neighbouring tables with `SmoothANR(ISP_NVRAM_ANR_INT_T, ISP_NVRAM_ANR_T)`;
+its input is the real, upper and lower ISO, the real, upper and lower zoom,
+then four tables of 0xc0 bytes (upper ISO / upper zoom, lower / upper,
+upper / lower, lower / lower). Run in emulation with one zoom, it gives the
+stock tables back at the levels themselves (but ANR_CON1's tile-edge field,
+which the tile words set anyway, and one flag bit), and blends between.
+`gen-dip-tuning.py` now runs it and `ISP_MGR_NBC::apply` at half-stop steps,
+ISO 100, 141, 200, 283, 400, 566, 800, 1131 and 1600, and writes one register
+list (50 registers rear, 53 front) with a row of values per step; 20 of the
+rear's change with ISO, the filter thresholds rising steadily (0x373c:
+0x0b080503 at ISO 100, 0x24181109 at 1600; the old set had 0x3323180d). The
+driver takes the step nearest the frame's ISO, counted as 100 x the sensor's
+whole gain (the gain control, its digital part included; the stock ISO scale
+for these sensors isn't known, so ISO 100 at 1x is an assumption), every
+frame. `nr_iso=0` goes back to the one set.
+
+The sharpening (SEEE, `ee=1`) had the same problem and the same fix: its one
+set was `EE_0070` of `EE_0060`-`0079`, again ISO 4000's. `SmoothEE` takes the
+same input (three ISOs, three zooms, four tables, here of 0x78 bytes in the
+same order) and gives the stock tables back at the levels but for one field of
+three words (0x46e8-0x46f0, their low byte), which it recomputes from the
+others. The generator runs it and `ISP_MGR_SEEE::apply` at the same steps (30
+registers a sensor; 9 of the rear's change with ISO): at low ISO the edge gain
+is much stronger than the old set's (0x46e8: 0x5a2818 to ISO 800, against
+0x282810 at ISO 4000) and it eases off from ISO 1131. `ee_iso=0` goes back to
+the one set; `ee` itself stays off by default until a lit scene has been
+looked at. To check on the phone: a dim and a bright scene against
+`nr_iso=0`/`ee_iso=0` (detail kept at low ISO, noise still cleaned at high),
+and that a change of step mid-preview doesn't show.
 
 **The DIP's interrupt and clock (2026-11-09).** The driver used to wait
 for each frame (and each split tile) by polling `CTL_START` with
@@ -1347,7 +1380,7 @@ with `top.seee_en` and `seee.se_edge` 2 (`dip_tdr.py --seee`;
 `configTpipeData` sets `se_edge` to SEEE_CTRL & 3, and the HAL's
 SEEE_CTRL is 2, EE on and SE off), split mode, and the 30 registers
 0x46c4-0x473c from the stock `ISP_MGR_SEEE::apply` run on a mid-ISO EE
-table (`gen-dip-tuning.py`, `*_seee` in `dip_tuning.h`; the EE table's
+table (`gen-dip-tuning.py`, then `*_seee` in `dip_tuning.h`, now the tuning file; the EE table's
 byte b goes to 0x46c8 + b). From `SmoothEE`'s field extraction the
 table's link and extra features are all off: `GLUT_LINK_EN` (0x46e0 bit
 21), `CBOOST_EN` (0x4714 bit 24), `PBC_EN` (0x471c bit 31). The tile
@@ -1441,6 +1474,133 @@ be off, which would make the AE under-expose — check on a lit scene with
 `ae_manual` stays set until the next stream stops; `ae_step`'s `exp_max` is
 the mode's nominal VTS, so it can't use the longer frames libcamera's default
 frame duration gives the rear full-res mode (20.6 fps).
+
+### Lens shading (LSC2, 2026-11-27, built, not yet run)
+
+Lenses darken and tint toward the corners; MediaTek's ISP corrects it with a
+gain surface per Bayer channel. In pass 2 that is LSC2 (`RGB_EN` bit 15),
+which reads its table through the DEPI port (0x650, `DMA_EN` bit 8; the HAL's
+own log calls it IMGCI). What was read from the stock libraries (offline,
+nothing run on the phone):
+
+- **Registers** (`ISP_MGR_LSC2::putBuf` and `apply` in
+  `libcam.hal3a.v3.lscMgr.so`): 0x1340 a fixed 0x30400000; 0x1344 the block
+  width in 12:0 and the blocks across - 1 in 17:13; 0x1348 the same for height
+  and down; 0x134c the last block's height in 12:0 and width in 28:16; 0x1350
+  and 0x1360 the strength in every byte (32 = full; `LscMgrDefault::setRatio`
+  caps it there). DEPI gets the table's address, a row of blocks' bytes as
+  XSIZE and stride and the rows as YSIZE (the HAL writes them without the
+  usual - 1), and the FIFO values of `PhyDipDrvImp::loadInitSetting` (0x66c-
+  0x674: 0x80000020, 0x00200020, 0x000a000a).
+- **Geometry** (`ILscTbl::makeConfig`, run in emulation and reproduced): 16 x
+  16 blocks over the frame in Bayer-quad units, the last block taking the
+  remainder. Rear binned 2336x1752: 15 blocks of 73 x 54 and a last of 73 x 66;
+  full 4672x3504: 146 x 109, last 146 x 117; front 1632x1224: 51 x 38, last
+  51 x 42. Checked against the stock golden table's header, which the same
+  function reproduces exactly (13 blocks of 165 x 124, last 175 x 132, at
+  4640x3488).
+- **Tables.** The shading NVRAM (`impGetDefaultData` type 2 of
+  `<sensor>_mipi_raw_tuning.so`, 1 MB) starts with the calibration image's
+  size and grid (rear 4640x3488, front 3264x2448, 17 x 17 points), then the
+  HAL's LUTs 0x6000 bytes apart (`LscNvramImp::getLut`): three filled, one a
+  light, each the hardware's coefficient table, 96 bytes a block (four
+  channels), 16 x 16 blocks. At 0x18028 is the golden module's 15 x 15 gain
+  grid that the HAL aligns this unit's own calibration against (the module's
+  OTP; `LscNvramImp::importEEPromData`); not used yet.
+- **Tile lists.** With LSC2 the stock tile engine adds four words a tile
+  (LSC2's block position in the tile) after UDM's, loaded under TCM bit 21:
+  20 words a tile at 2336x1752 instead of 16. `tools/camera/dip_tdr.py
+  --lsc2` makes them (24 new lists in `dip_tdr.h`, every size, resize and
+  NBC/SEEE combination); the driver runs them split, one tile per start, as
+  for NBC.
+
+In the driver (`titan_camera.c`, `dip_core.h` `dip_lsc2`): `lsc=1` turns it on
+(off by default until it is checked on a flat, evenly lit scene), `lsc_ct`
+picks the table (0-2, default 1; which light each is isn't known yet: the
+tables' base gains rise slightly from 0 to 2), `lsc_ratio` the strength
+(0-32). The table comes from `/lib/firmware/titan/lsc-<sensor>.bin`, which
+`tools/camera/gen-lsc.py --vendor VENDOR/lib64` makes from the phone's own
+vendor libraries (the stock getter in emulation; a 32-byte header, then the
+tables); without it the stream runs without shading and says so once. The
+DIP's `dip` sysfs line has a seventh field, the modules running (1 NBC, 2
+SEEE, 4 LSC2).
+
+On the phone (2026-11-29): the module has it (kernel #19's build), `lsc=0` as built; the tables
+were not on the phone, so `lsc=1` would have run without shading. They are now in
+`/var/lib/firmware/titan/` (searched first through `firmware_class.path`, set by
+`titan-until-image.service`), and `build-slim.sh` puts them in the next image's
+`/lib/firmware/titan/`. Never run yet.
+
+To check on the phone: a frame of a white wall with `lsc=0` and `lsc=1`
+(corners brighter and the colour even), each table for the light it suits,
+the full-resolution modes (the calibration crop is 0.7 % smaller than the
+rear's full frame; the table is stretched over the whole frame for now), and
+the DIP's time a frame.
+
+### The tuning as a file the phone makes (2026-11-30)
+
+The DIP tuning used to be compiled into titan_camera from a header
+generated on the Mac (`gen-dip-tuning.py`), so the module carried the
+vendor's tables. Now the module carries neutral values and loads
+`titan/dip-<sensor>.bin` when a stream starts (`dip_tuning_load`, once
+per sensor; without the file, the neutral values, and noise reduction and
+sharpening stay off). The file is little-endian 32-bit words: "TDIP",
+version 1, the counts (NBC pairs, SEEE pairs, ISO steps, NBC registers,
+SEEE registers, 0), then UDM (20), CCM (8), GGM (192), the one-set NBC and
+SEEE `{offset, value}` pairs, the ISO steps, and each module's register
+list followed by a row of values per step. The driver checks the sizes and
+that every register is NBC's (0x3700-0x37e4) or SEEE's (0x46c4-0x473c).
+
+`titan-vendor-files` (`userspace/titan-vendor/src/dip.rs`) makes the file
+without running vendor code. UDM, CCM and GGM are the libraries' data
+symbols, read from the ELF dynamic symbol table. The NBC and SEEE sets
+are what the HAL computes from the per-ISO tables (20 levels, ISO 100 to
+12800; the levels are a 16-bit list in `<sensor>_mipi_raw_tuning.so`).
+That computation was measured in the emulator by feeding it chosen tables
+and comparing outputs, then rewritten:
+
+- **The blend** (`SmoothANR`, `SmoothEE`) mixes the two neighbouring
+  levels' tables field by field. Each field's position, width and
+  signedness came from setting one bit at a time with the weight at 0, 1,
+  0.25, 0.5 and 0.75. The mix is single precision: `a + (b - a) * w` with
+  `w = (iso - lo) / (hi - lo)`, rounded half away from zero. Bits outside
+  the fields come out 0 (ANR_CON1's tile-edge field among them).
+- **Curve slopes are recomputed, not mixed.** Seven NBC words hold the
+  slopes of curves whose points are in other words: each slope is
+  `round(dy * 128 / dx)` (one curve: `dy * 8`), clamped to the field (±15,
+  ±31), with a run of 0 counted as 1. The x points start at 0, and one
+  curve runs to x = 255. One curve's slopes all measure from its first
+  point (0x372c), and in 0x37a8 the second slope runs from the first point
+  to the word's own low field. The SEEE edge curve has its points in
+  0x46e4-0x46f0 (x in bits 8-15, y in 16-25) and each word's low byte is
+  the slope into its point (`dy * 16 / dx`, -128 to 127, the first from
+  the origin, 0 when x is 0). Its last slope (0x46f4) is found by mixing
+  the curve's value at x = 255, rounded for each table and again after
+  the mix, then taking the slope to it.
+- **apply** writes the table's words to consecutive registers (NBC: words
+  0-42 at 0x3700, 43-47 at 0x37d4; SEEE: 0x46c8 on, with SEEE_CTRL 0x46c4
+  = 2). NBC's also sets ANR_CON1 bit 20 and writes eight fixed words at
+  0x37b4-0x37d0 (a luma curve and unity gains), and clears YUV_EN's NBC
+  bit when the table's enables (word 0, bits 0-1) are off.
+
+Checked: on this phone's libraries the files are byte for byte the
+emulation's (`gen-dip-tuning.py -o`), both sensors, all nine ISO steps;
+the tool records that by CRC-32 (`DIP_CRC`), as for the shading tables. On
+1,600 random blends of perturbed stock tables with increasing x points,
+21 differ from the emulation, each by one in a field whose exact value is
+a tie at .5. Curves with decreasing x points differ more; stock tables
+don't have them. On the phone (into a scratch folder) the two files came
+out the same from its own vendor partition, in 0.3 s with the other 13.
+
+With the new module swapped in for a stream (2026-11-30, rear camera, a
+dark scene), the DIP's registers read through `/dev/mem` matched the file:
+the colour matrix, and the NBC registers equal to the file's ISO 1600 row
+except ANR_CON1's tile-edge field, which the driver sets for each tile. The
+gamma LUT doesn't read back (zeros on the old module too). The registers
+matched the old module's, and so did the frame's mean Y (5.57 against 5.53).
+That test found a bug: `dip_setup` ran before `tc->active` was set, so the
+tuning (and `lsc_load`'s shading table) were picked for the front camera
+whatever was streaming. Both now take the stream's sensor.
 
 ## On Linux 6.12 (2026-11-02: works)
 

@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
 """
-gen-dip-tuning.py: generate modules/camera/dip/dip_tuning.h, the per-sensor
-pass-2 (DIP) tuning the camera drivers use, from your own phone's vendor
-libraries.
+gen-dip-tuning.py: the per-sensor pass-2 (DIP) tuning titan_camera loads,
+/lib/firmware/titan/dip-<sensor>.bin, from a phone's own vendor libraries,
+by running the stock HAL's code in emulation.
 
 The tables are MediaTek's and the sensor vendors' (in the stock
 libCamera_<sensor>mipiraw_*.so and libcam.hal3a.v3.so), so the project
-doesn't ship them: the published dip_tuning.h is a placeholder with neutral
-values (an identity colour matrix, a straight gamma, no noise reduction),
-which builds and runs but isn't tuned. Run this against the libraries from
-your phone's vendor partition to get the real ones:
+doesn't ship them: the driver's built-in dip_tuning.h is neutral (an
+identity colour matrix, a straight gamma, no noise reduction or sharpening).
+On the phone, titan-vendor-files makes the same files at first boot without
+emulation, redoing what the HAL does (userspace/titan-vendor, dip.rs); this
+is how that was worked out, and the reference it's checked against:
 
-    gen-dip-tuning.py --vendor VENDOR/lib64 [--system SYSTEM/lib64]
-                      [-o modules/camera/dip/dip_tuning.h] [--no-nbc]
+    gen-dip-tuning.py --vendor VENDOR/lib64 [--system SYSTEM/lib64] [-o DIR] [--no-nbc]
 
-(modules/camera/tools/ in the repository, with the emulator it uses,
-emu_hal.py; tools/camera/ in the working tree.)
+writes DIR/dip-ov16880.bin and DIR/dip-ov8865.bin (titan_camera.c,
+dip_tuning_load, has the format). (modules/camera/tools/ in the
+repository, with the emulator it uses, emu_hal.py; tools/camera/ in the
+working tree.)
 
   --vendor  the vendor partition's lib64 (libCamera_ov16880mipiraw_*.so,
             libCamera_ov8865mipiraw_*.so, libcam.hal3a.v3.so)
   --system  the system partition's lib64 (its libc++.so), for the noise
-            reduction tables only
-  --no-nbc  skip noise reduction (it needs Unicorn: pip install unicorn);
-            the drivers leave it off by default anyway (titan_camera nr=0)
+            reduction and sharpening tables only
+  --no-nbc  skip noise reduction and sharpening (they need Unicorn: pip
+            install unicorn); the driver then leaves them off
 
 What it takes (docs/camera.md, "Pass 2"):
 
@@ -33,7 +35,11 @@ What it takes (docs/camera.md, "Pass 2"):
   ggm  gamma: _GMA_0001's first curve, 192 words of B | G << 10 | R << 20
   nbc  noise reduction (NBC/ANR): the stock ISP_MGR_NBC::apply run in
        emulation (emu_hal.py) on the middle ANR table, as
-       {register offset, value} pairs
+       {register offset, value} pairs; and for each ISO step (ISO_STEPS) the
+       ANR tables of the two neighbouring ISO levels blended by the stock
+       SmoothANR first, the driver taking the step nearest its gain
+  seee sharpening (SEEE's EE): the same, from the EE tables (SmoothEE,
+       ISP_MGR_SEEE::apply), one set and a set per ISO step
 
 The result is yours: keep it local, like the libraries it came from.
 """
@@ -156,6 +162,116 @@ def nbc_tables(vendor, system):
     return out
 
 
+# the ISO steps of the noise reduction and sharpening: half stops over what the sensors'
+# gain reaches (1x-15.5x, taken as ISO 100-1550); beyond the last the last is used
+ISO_STEPS = (100, 141, 200, 283, 400, 566, 800, 1131, 1600)
+
+
+def iso_levels(vendor, sensor):
+    """the tuning's ISO levels (Paramctrl::map_ISO_index2value: a count at 0x108 of the ISP
+    NVRAM, CAMERA_DATA_TYPE 0, then the values), one ANR table each"""
+    from emu_hal import Hal
+    h = Hal(verbose=False)
+    h.lenient = True
+    lib = h.load(os.path.join(vendor, "%s_mipi_raw_tuning.so" % sensor))
+    h.start()
+    fn = h.sym(next(n for n in lib.exports if "impGetDefaultData" in n))
+    size = 0x4c4b40
+    buf = h.malloc(size)
+    h.call(fn, 0, 0, buf, size)
+    n, = struct.unpack("<H", bytes(h.uc.mem_read(buf + 0x108, 2)))
+    return list(struct.unpack("<%dh" % n, bytes(h.uc.mem_read(buf + 0x10a, 2 * n))))
+
+
+def _hal(vendor, system, sensor, pre):
+    """libcam.hal3a in emulation, ready for the ISP managers (the sensor map stubbed, GGM
+    seeded with the real gamma: NBC's apply reads it)"""
+    from emu_hal import Hal
+    h = Hal(verbose=False)
+    h.lenient = True
+    h.load(os.path.join(system, "libc++.so"))
+    h.load(os.path.join(vendor, "libcam.hal3a.v3.so"))
+    h.start()
+    for name in ("_ZN6NS3Av317mapSensorDevToIdxEi", "_ZN6NS3Av317mapSensorIdxToDevEi"):
+        h.uc.mem_write(h.sym(name), struct.pack("<II", 0x52800000, 0xD65F03C0))
+    gma = pre["%smipiraw_GMA_0001" % sensor]
+    buf = h.malloc(len(gma))
+    h.uc.mem_write(buf, gma)
+    h.call(h.sym("_ZN13NSIspTuningv311ISP_MGR_GGM3putIN11NSIspTuning15ISP_NVRAM_GGM_TEEERS0_RKT_"),
+           h.call(h.sym("_ZN13NSIspTuningv311ISP_MGR_GGM11getInstanceEN11NSIspTuning12ESensorDev_TE"), 0), buf)
+    return h
+
+
+# per module: the table name, the blend (Smooth*: real, upper and lower ISO, three zooms,
+# then the tables upper/upper-zoom, lower/upper-zoom, upper/lower-zoom, lower/lower-zoom),
+# the manager, its put and apply, the DIP enables it reads, and the registers it owns
+ISO_MODULES = {
+    "nbc": dict(
+        table="NBC_ANR",
+        smooth="_Z9SmoothANRRKN11NSIspTuning19ISP_NVRAM_ANR_INT_TERNS_15ISP_NVRAM_ANR_TE",
+        inst="_ZN13NSIspTuningv311ISP_MGR_NBC11getInstanceEN11NSIspTuning12ESensorDev_TE",
+        put="_ZN13NSIspTuningv311ISP_MGR_NBC3putIN11NSIspTuning15ISP_NVRAM_ANR_TEEERS0_RKT_",
+        apply="_ZN13NSIspTuningv311ISP_MGR_NBC5applyEN11NSIspTuning13EIspProfile_TEPV13_dip_x_reg_t_",
+        cam_info=False, enables={0x04: 0x60, 0x0C: 0x20}, span=(0, 0x6000)),
+    "seee": dict(
+        table="EE",
+        smooth="_Z8SmoothEERKN11NSIspTuning18ISP_NVRAM_EE_INT_TERNS_14ISP_NVRAM_EE_TE",
+        inst="_ZN13NSIspTuningv312ISP_MGR_SEEE11getInstanceEN11NSIspTuning12ESensorDev_TE",
+        put="_ZN13NSIspTuningv312ISP_MGR_SEEE3putIN11NSIspTuning14ISP_NVRAM_EE_TEEERS0_RKT_",
+        apply="_ZN13NSIspTuningv312ISP_MGR_SEEE5applyERKN11NSIspTuning13RAWIspCamInfoEPV13_dip_x_reg_t_",
+        cam_info=True, enables={0x04: 0x100}, span=(0x4000, 0x6000)),
+}
+
+
+def iso_tables(vendor, system, module):
+    """{sensor: (offsets, [values per ISO_STEPS step])}: the module's stock tables blended for
+    each ISO step as the HAL does (its Smooth* between the two neighbouring levels' tables),
+    then its ISP manager's put and apply; the same register list at every step"""
+    sys.path.insert(0, EMU_DIR if os.path.exists(os.path.join(EMU_DIR, "emu_hal.py"))
+                    else os.path.join(HERE, "..", "re"))
+    m = ISO_MODULES[module]
+    out = {}
+    for sensor, _, _ in SENSORS:
+        isos = iso_levels(vendor, sensor)
+        pre = lib(vendor, sensor, "Scene_Preview")
+        names = sorted(n for n in pre if n.startswith("%smipiraw_%s_" % (sensor, m["table"])))
+        if len(names) != len(isos) or isos[0] <= 0:
+            sys.exit("%s: %d %s tables for %d ISO levels" % (sensor, len(names), m["table"], len(isos)))
+        size = len(pre[names[0]])
+        h = _hal(vendor, system, sensor, pre)
+        smooth = h.sym(m["smooth"])
+        mgr = h.call(h.sym(m["inst"]), 0)
+        cam = h.malloc(0x4000)                 # RAWIspCamInfo: zeros (no bypass)
+        images = []
+        for iso in ISO_STEPS:
+            hi = max(next((k for k, v in enumerate(isos) if v >= iso), len(isos) - 1), 1)
+            lo = hi - 1
+            inp = h.malloc(0x18 + 4 * size)
+            blended = h.malloc(size + 0x40)
+            h.uc.mem_write(inp, struct.pack("<6I", min(iso, isos[-1]), isos[hi], isos[lo], 100, 100, 100))
+            for i, k in enumerate((hi, lo, hi, lo)):
+                h.uc.mem_write(inp + 0x18 + i * size, pre[names[k]])
+            h.call(smooth, inp, blended)
+            regs = h.malloc(0x6000)            # a DIP register image
+            for off, v in m["enables"].items():
+                h.w32(regs + off, v)
+            h.call(h.sym(m["put"]), mgr, blended)
+            before = bytes(h.uc.mem_read(regs, 0x6000))
+            if m["cam_info"]:
+                h.call(h.sym(m["apply"]), mgr, cam, regs)
+            else:
+                h.call(h.sym(m["apply"]), mgr, 0, regs)
+            images.append((before, bytes(h.uc.mem_read(regs, 0x6000))))
+        lo_, hi_ = m["span"]
+        offs = sorted({i for b, a in images for i in range(lo_, hi_, 4) if b[i:i + 4] != a[i:i + 4]})
+        vals = [[struct.unpack_from("<I", a, i)[0] for i in offs] for _, a in images]
+        out[sensor] = (offs, vals)
+        print("%s: %s at ISO %s (levels %s), %d registers" % (
+            sensor, module, "/".join(map(str, ISO_STEPS)), "/".join(map(str, isos[:6])) + "...",
+            len(offs)), file=sys.stderr)
+    return out
+
+
 def seee_tables(vendor, system):
     """{sensor: [(offset, value)]} from the stock ISP_MGR_SEEE::apply (edge enhancement)"""
     sys.path.insert(0, EMU_DIR if os.path.exists(os.path.join(EMU_DIR, "emu_hal.py"))
@@ -193,11 +309,18 @@ def seee_tables(vendor, system):
     return out
 
 
-def c_array(name, values, per_line=6):
-    lines = []
-    for i in range(0, len(values), per_line):
-        lines.append("\t" + " ".join("0x%08x," % v for v in values[i:i + per_line]))
-    return "static const u32 %s[%d] = {\n%s\n};\n" % (name, len(values), "\n".join(lines))
+def tdip(udm, ccm, ggm, nbc, seee, nbc_iso, seee_iso):
+    """titan_camera's dip-<sensor>.bin: "TDIP", version 1, the counts, then the tables"""
+    w = [0x50494454, 1, len(nbc), len(seee), len(ISO_STEPS), len(nbc_iso[0]), len(seee_iso[0]), 0]
+    w += udm + ccm + ggm
+    for o, v in nbc + seee:
+        w += [o, v]
+    w += list(ISO_STEPS)
+    for regs, vals in (nbc_iso, seee_iso):
+        w += regs
+        for row in vals:
+            w += row
+    return struct.pack("<%dI" % len(w), *w)
 
 
 def main():
@@ -205,54 +328,28 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vendor", required=True)
     ap.add_argument("--system")
-    ap.add_argument("-o", "--output", default=os.path.join(DIP_DIR, "dip_tuning.h"))
+    ap.add_argument("-o", "--output", default=".", help="directory for dip-<sensor>.bin")
     ap.add_argument("--no-nbc", action="store_true")
     a = ap.parse_args()
+    system = a.system or os.path.join(os.path.dirname(a.vendor.rstrip("/")), "..", "system", "lib64")
 
-    text = ["/* SPDX-License-Identifier: GPL-2.0 */",
-            "/* Stock per-sensor DIP tuning, extracted from the vendor libCamera_<sensor>_*.so tables",
-            " * by tools/camera/gen-dip-tuning.py (see docs/camera.md \"Pass 2\"). Index 0 rear",
-            " * OV16880, 1 front OV8865. Generated from your phone's libraries: keep it local. */",
-            ""]
+    none = {s: [] for s, _, _ in SENSORS}
+    nbc = none if a.no_nbc else nbc_tables(a.vendor, system)
+    seee = none if a.no_nbc else seee_tables(a.vendor, system)
+    iso = {m: ({s: ([], []) for s, _, _ in SENSORS} if a.no_nbc else iso_tables(a.vendor, system, m))
+           for m in ("nbc", "seee")}
+    os.makedirs(a.output, exist_ok=True)
     for sensor, udm, ccm in SENSORS:
         pre = lib(a.vendor, sensor, "Scene_Preview")
         cap = lib(a.vendor, sensor, "Scene_Capture")
-        text.append(c_array("%s_udm" % sensor, words(pre["%smipiraw_%s" % (sensor, udm)])[:20]))
-        text.append("/* first matrix of %smipiraw_%s, plus the HAL fixed control words */"
-                    % (sensor, ccm))
-        text.append(c_array("%s_ccm" % sensor,
-                            words(cap["%smipiraw_%s" % (sensor, ccm)])[4:10] + list(CCM_CONTROL),
-                            per_line=8))
-        text.append("/* %smipiraw_GMA_0001, first curve: B | G << 10 | R << 20 */" % sensor)
-        text.append(c_array("%s_ggm" % sensor, words(pre["%smipiraw_GMA_0001" % sensor])[:192]))
-
-    if a.no_nbc:
-        nbc = {s: [] for s, _, _ in SENSORS}
-        text.append("/* Noise reduction (NBC/ANR): not generated (--no-nbc), so none */")
-    else:
-        nbc = nbc_tables(a.vendor, a.system or os.path.join(os.path.dirname(a.vendor.rstrip("/")),
-                                                            "..", "system", "lib64"))
-        text.append("/* Noise reduction (NBC/ANR) registers, from the stock ISP_MGR_NBC::apply")
-        text.append(" * run on a mid-ISO ANR table. {offset, value} pairs. */")
-    for sensor, _, _ in SENSORS:
-        pairs = "".join("\t{ 0x%04x, 0x%08x },\n" % p for p in nbc[sensor])
-        text.append("static const u32 %s_nbc[%s][2] = {\n%s};" % (
-            sensor, len(nbc[sensor]) or "", pairs))
-    if a.no_nbc:
-        seee = {s: [] for s, _, _ in SENSORS}
-        text.append("/* Edge enhancement (SEEE): not generated (--no-nbc), so none */")
-    else:
-        seee = seee_tables(a.vendor, a.system or os.path.join(os.path.dirname(a.vendor.rstrip("/")),
-                                                              "..", "system", "lib64"))
-        text.append("/* Edge enhancement (SEEE: EE, the sharpening) registers, from the stock")
-        text.append(" * ISP_MGR_SEEE::apply run on a mid-ISO EE table. {offset, value} pairs. */")
-    for sensor, _, _ in SENSORS:
-        pairs = "".join("\t{ 0x%04x, 0x%08x },\n" % p for p in seee[sensor])
-        text.append("static const u32 %s_seee[%s][2] = {\n%s};" % (
-            sensor, len(seee[sensor]) or "", pairs))
-    with open(a.output, "w") as f:
-        f.write("\n".join(text) + "\n")
-    print("wrote %s" % a.output, file=sys.stderr)
+        data = tdip(words(pre["%smipiraw_%s" % (sensor, udm)])[:20],
+                    words(cap["%smipiraw_%s" % (sensor, ccm)])[4:10] + list(CCM_CONTROL),
+                    words(pre["%smipiraw_GMA_0001" % sensor])[:192],
+                    nbc[sensor], seee[sensor], iso["nbc"][sensor], iso["seee"][sensor])
+        path = os.path.join(a.output, "dip-%s.bin" % sensor)
+        with open(path, "wb") as f:
+            f.write(data)
+        print("wrote %s (%d bytes)" % (path, len(data)), file=sys.stderr)
 
 
 if __name__ == "__main__":

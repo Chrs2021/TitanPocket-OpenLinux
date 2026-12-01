@@ -164,8 +164,8 @@ static const u32 init_regs[][2] = {
 static const struct {
 	const u32 *udm, *ccm, *ggm;
 } tuning[2] = {
-	{ ov16880_udm, ov16880_ccm, ov16880_ggm },
-	{ ov8865_udm, ov8865_ccm, ov8865_ggm },
+	{ dip_neutral_udm, dip_neutral_ccm, dip_neutral_ggm },	/* untuned: titan_camera loads */
+	{ dip_neutral_udm, dip_neutral_ccm, dip_neutral_ggm },	/* the phone's own (dip-*.bin) */
 };
 
 /* built-in tile lists (dip_tdr.h): width, height, input stride, OBC2 */

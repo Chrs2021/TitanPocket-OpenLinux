@@ -43,6 +43,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -108,11 +109,36 @@ module_param(dip_tcm3, uint, 0644);
 static uint nr_con1_clr = 0x31100000;
 module_param(nr_con1_clr, uint, 0644);
 MODULE_PARM_DESC(nr_con1_clr, "bits cleared in NBC's ANR_CON1 (0x3700)");
+/* noise reduction that follows the gain: the stock tables blended for the frame's ISO
+ * (100 x the sensor's total gain; the tuning file's steps); off: one set for every
+ * ISO (the stock middle table, ISO 4000's, before 2026-11-27) */
+static bool nr_iso = true;
+module_param(nr_iso, bool, 0644);
+MODULE_PARM_DESC(nr_iso, "noise reduction strength by ISO (else one fixed set)");
+/* the same for the sharpening (ee): the stock EE tables blended per ISO step; off:
+ * one set (the stock middle table, also ISO 4000's) */
+static bool ee_iso = true;
+module_param(ee_iso, bool, 0644);
+MODULE_PARM_DESC(ee_iso, "sharpening strength by ISO (else one fixed set)");
 static uint nr_lut;	/* experiments: the ANR LUT (0x3300-0x36fc), the HAL fills it per frame */
 module_param(nr_lut, uint, 0644);
 static bool ee;	/* edge enhancement (SEEE's EE): docs/camera.md */
 module_param(ee, bool, 0644);
 MODULE_PARM_DESC(ee, "sharpening (SEEE edge enhancement) in the hardware ISP YUYV path");
+/* Lens shading (LSC2): the stock tuning's coefficient table for the light
+ * lsc_ct (0-2: the tuning's three), from /lib/firmware/titan/lsc-<sensor>.bin,
+ * which tools/camera/gen-lsc.py makes from the phone's own vendor libraries;
+ * at lsc_ratio (0-32, 32 = the table as it is). Off by default until it is
+ * checked on a flat, evenly lit scene. */
+static bool lsc;
+module_param(lsc, bool, 0644);
+MODULE_PARM_DESC(lsc, "lens shading correction (LSC2) in the hardware ISP YUYV path");
+static uint lsc_ct = 1;
+module_param(lsc_ct, uint, 0644);
+MODULE_PARM_DESC(lsc_ct, "lens shading: which of the tuning's three tables (0-2)");
+static uint lsc_ratio = 32;
+module_param(lsc_ratio, uint, 0644);
+MODULE_PARM_DESC(lsc_ratio, "lens shading strength, 0-32 (32: full)");
 static bool nr_smx;	/* experiments: allocate SMX for NBC (unused by these tile lists) */
 module_param(nr_smx, bool, 0644);
 /* img_sel, the DIP's clock, set at every stream start. 0: automatic, 364 MHz
@@ -369,7 +395,8 @@ struct titan_cam {
 	int rc, rn;			/* raw ring: index being filled / programmed next */
 	struct dip_buf tdr, desc;	/* DIP tile list + CQ descriptor */
 	struct dip_buf smx;		/* NBC's stripe memory (dip_core.h) */
-	bool nr, ee;			/* this stream runs NBC / SEEE: asked, and a tile list */
+	struct dip_buf lsc_tbl;		/* LSC2's table (lsc_load) */
+	bool nr, ee, lsc;		/* this stream runs NBC / SEEE / LSC2: asked, and a tile list */
 	struct work_struct dip_work;
 	int dip_ready;			/* raw ring index ready for the DIP, -1 none */
 	bool dip_busy;
@@ -1894,13 +1921,16 @@ static ssize_t ae_show(struct device *dev, struct device_attribute *attr, char *
 }
 static DEVICE_ATTR_RO(ae);
 
-/* DIP worker stats for this stream: "frames busy nobuf rawerr us us_max" */
+/* DIP worker stats for this stream: "frames busy nobuf rawerr us us_max mods",
+ * mods the modules running (DIP_MOD_*: 1 NBC, 2 SEEE, 4 LSC2) */
 static ssize_t dip_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct titan_cam *tc = container_of(dev, struct titan_sensor, dev)->tc;
 
-	return sprintf(buf, "%llu %llu %llu %llu %u %u\n", tc->dip_frames, tc->dip_drops,
-		       tc->dip_nobuf, tc->dip_rawerr, tc->dip_us, tc->dip_us_max);
+	return sprintf(buf, "%llu %llu %llu %llu %u %u %d\n", tc->dip_frames, tc->dip_drops,
+		       tc->dip_nobuf, tc->dip_rawerr, tc->dip_us, tc->dip_us_max,
+		       (int)((tc->nr ? DIP_MOD_NBC : 0) | (tc->ee ? DIP_MOD_SEEE : 0) |
+			     (tc->lsc ? DIP_MOD_LSC2 : 0)));
 }
 static DEVICE_ATTR_RO(dip);
 
@@ -1927,6 +1957,145 @@ static void dip_teardown(struct titan_cam *tc)
 	dipbuf_free(tc, &tc->tdr);
 	dipbuf_free(tc, &tc->desc);
 	dipbuf_free(tc, &tc->smx);
+	dipbuf_free(tc, &tc->lsc_tbl);
+}
+
+/*
+ * The lens shading table for the streaming sensor into tc->lsc_tbl: lsc-<sensor>.bin
+ * is a 32-byte header ("TLSC", version 1, tables, bytes a table, the
+ * calibration image's width and height, grid points a side, 0) and the
+ * tables, each DIP_LSC_TABLE bytes (dip_core.h). The buffer has a spare row
+ * of blocks after it: DEPI is given the HAL's sizes, which may read one more.
+ */
+#define LSC_MAGIC	0x43534c54	/* "TLSC" */
+
+static int lsc_load(struct titan_cam *tc, struct titan_sensor *s)
+{
+	const char *name = s->d->has_focus ? "titan/lsc-ov16880.bin" : "titan/lsc-ov8865.bin";
+	const struct firmware *fw;
+	const u32 *h;
+	int ret;
+
+	ret = request_firmware(&fw, name, tc->dev);
+	if (ret)
+		return ret;
+	h = (const u32 *)fw->data;
+	if (fw->size < 32 || h[0] != LSC_MAGIC || h[1] != 1 || h[3] != DIP_LSC_TABLE ||
+	    h[6] != DIP_LSC_GRID + 1 || lsc_ct >= h[2] ||
+	    fw->size < 32 + (size_t)h[2] * DIP_LSC_TABLE) {
+		dev_err(tc->dev, "%s: not a lens shading table for this driver\n", name);
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = dipbuf_alloc(tc, &tc->lsc_tbl, DIP_LSC_TABLE + DIP_LSC_ROW);
+	if (!ret) {
+		memcpy(tc->lsc_tbl.vaddr, fw->data + 32 + lsc_ct * DIP_LSC_TABLE, DIP_LSC_TABLE);
+		memset(tc->lsc_tbl.vaddr + DIP_LSC_TABLE, 0, DIP_LSC_ROW);
+	}
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+/*
+ * The phone's own DIP tuning for a sensor, from dip-<sensor>.bin (titan-vendor-files
+ * makes it from the vendor partition's camera libraries; the values aren't ours to
+ * ship, so dip_tuning.h holds only neutral ones). Little-endian 32-bit words:
+ *
+ *   header   "TDIP", version 1, nbc pairs, seee pairs, ISO steps, nbc registers,
+ *            seee registers, 0
+ *   udm[20], ccm[8], ggm[192]
+ *   nbc[pairs][2], seee[pairs][2]         {offset, value}: one set for any ISO
+ *   isos[steps]                           ascending
+ *   nbc regs[n], nbc vals[steps][n]       a row per ISO step
+ *   seee regs[n], seee vals[steps][n]
+ *
+ * Loaded once per sensor and kept; without a file the sensor stays on the
+ * neutral values, with noise reduction and sharpening off (no sets).
+ */
+#define DIP_TUNING_MAGIC	0x50494454	/* "TDIP" */
+#define DIP_TUNING_MAX		256		/* pairs or registers a set */
+
+static bool dip_tuning_reg_ok(u32 off, bool nbc)
+{
+	return !(off & 3) && (nbc ? off >= 0x3700 && off < 0x37e8 : off >= 0x46c4 && off < 0x4740);
+}
+
+static int dip_tuning_load(struct titan_cam *tc, int sensor)
+{
+	static bool loaded[2];
+	const char *name = sensor ? "titan/dip-ov8865.bin" : "titan/dip-ov16880.bin";
+	struct dip_tuning t = {};
+	const struct firmware *fw;
+	const u32 *h, *p;
+	size_t words;
+	u32 *buf;
+	int i, ret;
+
+	if (loaded[sensor])
+		return 0;
+	ret = firmware_request_nowarn(&fw, name, tc->dev);
+	if (ret)
+		return ret;
+	h = (const u32 *)fw->data;
+	ret = -EINVAL;
+	if (fw->size < 32 || h[0] != DIP_TUNING_MAGIC || h[1] != 1 ||
+	    h[2] > DIP_TUNING_MAX || h[3] > DIP_TUNING_MAX || h[4] > 32 ||
+	    h[5] > DIP_TUNING_MAX || h[6] > DIP_TUNING_MAX)
+		goto bad;
+	words = 8 + 220 + 2 * h[2] + 2 * h[3] + h[4] + h[5] * (1 + h[4]) + h[6] * (1 + h[4]);
+	if (fw->size != 4 * words)
+		goto bad;
+	buf = devm_kmemdup(tc->dev, fw->data, fw->size, GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	p = buf + 8;
+	t.udm = p;
+	t.ccm = p + 20;
+	t.ggm = p + 28;
+	p += 220;
+	t.nnbc = h[2];
+	t.nbc = (const u32 (*)[2])p;
+	p += 2 * t.nnbc;
+	t.nseee = h[3];
+	t.seee = (const u32 (*)[2])p;
+	p += 2 * t.nseee;
+	t.nisos = h[4];
+	t.isos = p;
+	p += t.nisos;
+	t.nbc_iso = (struct dip_iso_set){ p, p + h[5], h[5], h[5] ? t.nisos : 0 };
+	p += h[5] * (1 + t.nisos);
+	t.seee_iso = (struct dip_iso_set){ p, p + h[6], h[6], h[6] ? t.nisos : 0 };
+	/* the registers must be NBC's or SEEE's own, the steps ascending */
+	for (i = 0; i < t.nnbc; i++)
+		if (!dip_tuning_reg_ok(t.nbc[i][0], true))
+			goto bad_free;
+	for (i = 0; i < t.nseee; i++)
+		if (!dip_tuning_reg_ok(t.seee[i][0], false))
+			goto bad_free;
+	for (i = 0; i < t.nbc_iso.nregs; i++)
+		if (!dip_tuning_reg_ok(t.nbc_iso.regs[i], true))
+			goto bad_free;
+	for (i = 0; i < t.seee_iso.nregs; i++)
+		if (!dip_tuning_reg_ok(t.seee_iso.regs[i], false))
+			goto bad_free;
+	for (i = 0; i < t.nisos; i++)
+		if (!t.isos[i] || (i && t.isos[i] <= t.isos[i - 1]))
+			goto bad_free;
+	dip_tuning[sensor] = t;
+	loaded[sensor] = true;
+	dev_info(tc->dev, "%s: DIP tuning, %d ISO steps\n", name, t.nisos);
+	ret = 0;
+	goto out;
+bad_free:
+	devm_kfree(tc->dev, buf);
+bad:
+	dev_err(tc->dev, "%s: not a DIP tuning file for this driver\n", name);
+out:
+	release_firmware(fw);
+	return ret;
 }
 
 /* raw ring + tile list + CQ descriptor */
@@ -1957,7 +2126,8 @@ static const struct crz_size *find_crz(u32 ow, u32 oh)
 static u32 crz_w(struct titan_cam *tc) { return tc->out_w != tc->width ? tc->out_w : 0; }
 static u32 crz_h(struct titan_cam *tc) { return tc->out_w != tc->width ? tc->out_h : 0; }
 
-static int dip_setup(struct titan_cam *tc)
+/* the DIP's buffers and modules for a stream from sensor s (not yet tc->active) */
+static int dip_setup(struct titan_cam *tc, struct titan_sensor *s)
 {
 	size_t rawsz = tc->raw_stride * tc->height;
 	int i, ret;
@@ -1972,18 +2142,36 @@ static int dip_setup(struct titan_cam *tc)
 		ret = dipbuf_alloc(tc, &tc->desc, CQ_SLOTS * 8);
 	/* NBC's stripe memory (SMX, ~41 MB): only for tiles split in rows, which
 	 * these lists don't use; kept for experiments (nr_smx) */
+	/* the phone's own tuning; without it the neutral values, and no noise
+	 * reduction or sharpening (their registers come only from the tuning) */
+	i = s->d->has_focus ? 0 : 1;
+	if (dip_tuning_load(tc, i))
+		dev_warn_once(tc->dev, "no DIP tuning file for the %s camera: untuned colours\n",
+			      i ? "front" : "rear");
 	/* noise reduction where there's a tile list for it, else without */
-	tc->nr = nr && dip_find_tdr_out(tc->width, tc->height, tc->raw_stride, tc->black >= 0,
+	tc->nr = nr && dip_tuning[i].nnbc && dip_find_tdr_out(tc->width, tc->height, tc->raw_stride, tc->black >= 0,
 					DIP_MOD_NBC | (ee ? DIP_MOD_SEEE : 0), crz_w(tc), crz_h(tc));
-	tc->ee = ee && dip_find_tdr_out(tc->width, tc->height, tc->raw_stride, tc->black >= 0,
+	tc->ee = ee && dip_tuning[i].nseee && dip_find_tdr_out(tc->width, tc->height, tc->raw_stride, tc->black >= 0,
 					DIP_MOD_SEEE | (tc->nr ? DIP_MOD_NBC : 0), crz_w(tc), crz_h(tc));
 	if (!ret && tc->nr && nr_smx)
 		ret = dipbuf_alloc(tc, &tc->smx, DIP_SMX_TOTAL);
 	if (ret)
 		goto err;
+	/* lens shading where there's a tile list and a table for it, else without */
+	tc->lsc = lsc && dip_find_tdr_out(tc->width, tc->height, tc->raw_stride, tc->black >= 0,
+					  DIP_MOD_LSC2 | (tc->nr ? DIP_MOD_NBC : 0) |
+					  (tc->ee ? DIP_MOD_SEEE : 0), crz_w(tc), crz_h(tc));
+	if (tc->lsc) {
+		int r = lsc_load(tc, s);
+
+		if (r) {
+			dev_warn(tc->dev, "lens shading off: no table (%d)\n", r);
+			tc->lsc = false;
+		}
+	}
 	if (!dip_find_tdr_out(tc->width, tc->height, tc->raw_stride, tc->black >= 0,
-			      (tc->nr ? DIP_MOD_NBC : 0) | (tc->ee ? DIP_MOD_SEEE : 0),
-			      crz_w(tc), crz_h(tc))) {
+			      (tc->nr ? DIP_MOD_NBC : 0) | (tc->ee ? DIP_MOD_SEEE : 0) |
+			      (tc->lsc ? DIP_MOD_LSC2 : 0), crz_w(tc), crz_h(tc))) {
 		dev_err(tc->dev, "no DIP tile list for %ux%u stride %u%s\n",
 			tc->width, tc->height, tc->raw_stride, tc->black >= 0 ? " +OBC2" : "");
 		ret = -EINVAL;
@@ -1997,6 +2185,12 @@ static int dip_setup(struct titan_cam *tc)
 err:
 	dip_teardown(tc);
 	return ret;
+}
+
+/* the frame's ISO for the DIP's per-ISO tuning: 100 x the sensor's whole gain */
+static u32 frame_iso(struct titan_cam *tc)
+{
+	return tc->active ? 100 * READ_ONCE(tc->active->gain->cur.val) / 128 : 0;
 }
 
 /* grey-world white balance from a subsample of the packed RAW10 frame */
@@ -2041,8 +2235,14 @@ static void dip_work_fn(struct work_struct *w)
 			.sensor = tc->active && tc->active->d->has_focus ? 0 : 1,
 			.black = tc->black,
 			.nbc = tc->nr, .seee = tc->ee,
+			/* ISO 100 at 1x: the gain control is the sensor's whole gain, its
+			 * digital part included (128 = 1x) */
+			.nbc_iso = nr_iso ? frame_iso(tc) : 0,
+			.seee_iso = ee_iso ? frame_iso(tc) : 0,
+			.lsc_mva = tc->lsc ? tc->lsc_tbl.mva : 0, .lsc_ratio = lsc_ratio,
 			.out_w = crz_w(tc), .out_h = crz_h(tc),
-			.split = dip_split || tc->nr || tc->ee,	/* NBC's tiles: dip_split_layout */
+			/* tiles longer than the loader's 16 words: dip_split_layout */
+			.split = dip_split || tc->nr || tc->ee || tc->lsc,
 			.keep = dip_keep, .pad = dip_pad, .padval = dip_padval,
 			.tcm2 = dip_tcm2,
 			.probe = dip_map, .tcm0 = dip_tcm0, .tcm3 = dip_tcm3, .probe_xor = dip_map_xor,
@@ -2211,7 +2411,7 @@ static int start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = imgsys_on(tc);
 		if (!ret) {
 			dip_set_rate(tc);
-			ret = dip_setup(tc);
+			ret = dip_setup(tc, s);
 			if (ret)	/* no tile list, no memory: let ISP power off again */
 				imgsys_off(tc);
 		}
