@@ -1,0 +1,10 @@
+[Unit]
+Description=Record how the last boot ended (/var/log/titan-boots.log)
+After=systemd-journald.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/titan-sleeplog boot
+
+[Install]
+WantedBy=multi-user.target

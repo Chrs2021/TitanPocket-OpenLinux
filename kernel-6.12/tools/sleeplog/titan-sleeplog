@@ -1,0 +1,52 @@
+#!/bin/sh
+# titan-sleeplog: the sleep-related lines of this boot's journal, kept on disk in
+# /var/log/titan-sleep.log while deep sleep is being debugged (the journal itself
+# lives in RAM: journald.conf Storage=volatile). Suspend syncs the filesystems on
+# entry, so the lines that lead into a hang survive a forced reset. 1 MB, one old
+# copy. A debug tool, off by default: systemctl enable --now titan-sleeplog
+#
+# /var/log/titan-boots.log keeps, never rotated, only each boot's header and the
+# SPM driver's report on how the boot before it ended (its suspend breadcrumb and
+# the PMIC/watchdog reset status), a few hundred bytes a boot: the reset history
+# for tools/power/sleepcrash.py. "titan-sleeplog boot" writes only that record
+# and exits (titan-bootlog.service, on by default; once a boot, whichever runs
+# first). On the image-based system /var is the state partition's, so both logs
+# outlive an image change; the header names the booted image.
+L=/var/log/titan-sleep.log
+B=/var/log/titan-boots.log
+I=$(cat /sysroot/titan/current 2>/dev/null)
+H="=== boot $(date '+%F %T') $(uname -r) #$(uname -v | sed 's/^#\([0-9]*\).*/\1/')${I:+ image=$I} $(grep -o 'mt6771_[a-z]*\.[^ ]*' /proc/cmdline | tr '\n' ' ')"
+if [ ! -e /run/titan-bootlog ]; then	# the boot record, once a boot
+	touch /run/titan-bootlog
+	{ echo "$H"
+	  journalctl -k -b --no-tail -o short-monotonic --no-hostname | grep -E "mt6771-spm.*last boot"
+	} >> $B
+	# The preloader's own record of each reset (it reads the PMIC's power-off
+	# cause and the watchdog's status, prints them, then clears them; LK saves
+	# its log to expdb): one "preloader:" line per preloader run, times in UTC,
+	# each kept once. A sleep reset shows two runs: the watchdog's ("AP
+	# Watchdog", STA 0x2 = the SPM's) and LK's cold reset after it. A
+	# "preloader-mark:" line is the step mt6771-spm had marked in the watchdog's
+	# NONRST_REG when it was reset (kernel #127+: 0x5c, suspends done, step).
+	# A record with no RTC time before it (a copy of the kernel's own "last
+	# boot's end" lines) is skipped. (tr in place of strings: no binutils.)
+	tr -c '[:print:]' '\n' < /dev/disk/by-partlabel/expdb 2>/dev/null | awk '
+		/Current RTC time:/ { t = $0; sub(/.*time:/, "", t) }
+		/\[PMIC\]POFFSTS/ { p = $0; sub(/.*=/, "", p) }
+		/\[PMIC\]TOP_RST_MISC/ { m = $0; sub(/.*=/, "", m) }
+		/\[pmic_check_rst\]/ { v = $0; sub(/.*\] /, "", v) }
+		/\[RGU\] STA:/ && t != "" { s = $NF; print "preloader: " t " poffsts " p " rst_misc " m " " v " wdt_sta " s }
+		/\[RGU\] NONRST_REG:/ && $NF ~ /^0x5[Cc]/ { print "preloader-mark: " t " nonrst " $NF }
+	' | sort -u | while read -r l; do grep -qxF "$l" $B || echo "$l" >> $B; done
+fi
+[ "$1" = boot ] && exit 0
+if [ ! -e /run/titan-sleeplog ]; then	# once a boot, not on a restart
+	touch /run/titan-sleeplog
+	[ -f $L ] && [ "$(stat -c %s $L)" -gt 1048576 ] && mv $L $L.old
+	echo "$H" >> $L
+	F="--no-tail"
+else
+	F="-n 0"	# a restart: don't log this boot's lines twice
+fi
+exec journalctl -b $F -f -o short-monotonic --no-hostname |
+	grep --line-buffered -E 'PM: |mt6771-spm|mcdi|titan-powerkey|vblank|panfrost.*(error|timeout)|WARNING|Oops|BUG|Unable to handle|Kernel panic|watchdog' >> $L

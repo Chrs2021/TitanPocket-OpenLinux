@@ -1,0 +1,10 @@
+[Unit]
+Description=Sleep log on disk while debugging deep sleep (/var/log/titan-sleep.log; off by default)
+After=systemd-journald.service
+
+[Service]
+ExecStart=/usr/local/sbin/titan-sleeplog
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
