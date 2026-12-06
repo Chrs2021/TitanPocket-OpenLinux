@@ -3,8 +3,8 @@
 # Mac from the project root after tools/mainline/build.sh:
 #   tools/mainline/mkboot.sh        # -> out/mainline/boot-6.12.img
 #
-# Repacked with magiskboot from the boot image that was on the phone, like
-# ./mkboot.sh, so the v2 header and cmdline stay as LK expects; the kernel
+# Packed by tools/mainline/bootimg.py with the stock image's v2 header values and
+# cmdline, as LK expects (no phone image needed: a release builds anywhere); the kernel
 # is our 6.12 Image.gz, the header's dtb is ours, the ramdisk is our small
 # one (busybox, reboot-bootloader, udhcpd.conf and
 # tools/mainline/ramdisk-init), and the cmdline gets the bring-up
@@ -13,10 +13,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
 OUT=$ROOT/out/mainline
-BASE_IMG=$ROOT/backups/boot_device_magisk_20261010.img
 
 rm -rf "$OUT/rd" "$OUT/repack"
-mkdir -p "$OUT/rd/bin" "$OUT/rd/etc" "$OUT/rd/proc" "$OUT/rd/sys" "$OUT/rd/dev" "$OUT/rd/tmp" "$OUT/repack"
+mkdir -p "$OUT/rd/bin" "$OUT/rd/etc" "$OUT/rd/proc" "$OUT/rd/sys" "$OUT/rd/dev" "$OUT/rd/tmp"
 cp userspace/build/bin/busybox userspace/build/bin/reboot-bootloader "$OUT/rd/bin/"
 cp userspace/rootfs/etc/udhcpd.conf "$OUT/rd/etc/"
 cp tools/mainline/ramdisk-init "$OUT/rd/init"
@@ -41,8 +40,6 @@ for try in 1 2 3 4 5 6; do
 	sleep 2
 done
 
-cd "$OUT/repack"
-"$ROOT/magiskboot" unpack -h "$BASE_IMG" >/dev/null 2>&1
 # Bring-up cmdline, appended to the stock one LK expects:
 # - clk_ignore_unused, pd_ignore_unused, regulator_ignore_unused: Linux
 #   must not switch off the clocks, power domains and PMIC supplies LK
@@ -116,22 +113,15 @@ if [ "${QUIET:-0}" = 1 ]; then
 else
 	verbosity="ignore_loglevel"
 fi
-sed -i '' "/^cmdline=/s/\$/$flags $verbosity${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}/" header
-grep '^cmdline=' header
-cp "$OUT/Image.gz" kernel
-# LK reads the header's dtb as an Android DT table (magic 0xd7b7ab1e), as
-# in the stock image: a 32-byte header, one 32-byte entry, then the FDT.
-python3 - "$OUT/mt6771-unihertz-titan-pocket.dtb" dtb <<'PY'
-import struct, sys
-fdt = open(sys.argv[1], 'rb').read()
-hdr = struct.pack('>8I', 0xd7b7ab1e, 0x40 + len(fdt), 0x20, 0x20, 1, 0x20, 2048, 0)
-ent = struct.pack('>8I', len(fdt), 0x40, 0, 0, 0, 0, 0, 0)
-open(sys.argv[2], 'wb').write(hdr + ent + fdt)
-PY
-cp "$OUT/ramdisk.cpio" ramdisk.cpio
-"$ROOT/magiskboot" repack "$BASE_IMG" "$OUT/boot-6.12.img"
+cmdline="${flags# } $verbosity${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}"
+# packed from scratch with the stock image's header values (tools/mainline/bootimg.py; until
+# 2026-12-05 repacked from the phone's own boot image with magiskboot, which writes the same
+# bytes but for the ramdisk's gzip stream); the dtb goes in wrapped in the DT table LK reads
+python3 "$ROOT/tools/mainline/bootimg.py" --kernel "$OUT/Image.gz" --ramdisk "$OUT/ramdisk.cpio" \
+	--dtb "$OUT/mt6771-unihertz-titan-pocket.dtb" --cmdline "$cmdline" "$OUT/boot-6.12.img"
+echo "cmdline: bootopt=64S3,32N2,64N2 buildvariant=user $cmdline"
 # LK needs an AVB footer (tools/mainline/avb-footer.py): our own unsigned one, which an unlocked
-# LK takes (2026-12-01), in place of the stock signed one magiskboot keeps; AVB=stock keeps the stock
+# LK takes (2026-12-01); AVB=stock puts in the stock signed one (from the phone's own image) instead
 if [ "${AVB:-own}" = stock ]; then
 	python3 "$ROOT/tools/mainline/avb-footer.py" --stock "$OUT/boot-6.12.img"
 else

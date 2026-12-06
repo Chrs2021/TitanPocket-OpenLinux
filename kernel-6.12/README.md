@@ -17,6 +17,8 @@ The work is in progress; see the table below for what works.
 | `patches/` | the port, one patch per subsystem, for `git am` on v6.12.118 |
 | `tools/build.sh` | configures and builds `Image.gz` and the board's device tree |
 | `tools/mkboot.sh` | packs an Android v2 boot image that the phone's LK bootloader accepts |
+| `tools/bootimg.py` | writes that image's v2 header and sections from scratch |
+| `tools/avb-footer.py` | adds the unsigned AVB footer LK needs |
 | `tools/ramdisk-init` | `/init` of the boot image's small ramdisk: USB gadget, then Debian |
 
 The CONNSYS drivers (Wi-Fi, Bluetooth, FM, GPS) for 6.12 are out of
@@ -74,12 +76,15 @@ against.
 ## Boot image
 
 LK boots only an Android v2 boot image, and reads the header's device
-tree as an Android DT table. `tools/mkboot.sh` repacks the phone's own
-boot image with `magiskboot` (so the header and stock command line stay
-as LK expects), replacing the kernel, the device tree (wrapped in a DT
-table) and the ramdisk. The tools assume our workspace's layout: the
-stock boot image, `magiskboot`, a static busybox and `udhcpd.conf`;
-adjust the paths at the top of the script.
+tree as an Android DT table. `tools/mkboot.sh` builds the small ramdisk and
+packs the image with `tools/bootimg.py`, from scratch: the stock image's v2
+header values and command line (no phone image or `magiskboot` needed), our
+kernel, the device tree wrapped in a DT table, and the ramdisk; then
+`tools/avb-footer.py` adds the unsigned AVB footer LK needs. With the same
+inputs, `bootimg.py` writes the bytes a `magiskboot` repack of the stock image
+does, apart from the ramdisk's gzip stream. The ramdisk takes a static busybox
+and `udhcpd.conf` from our workspace's layout; adjust the paths at the top of
+the script.
 
 The command line gains:
 
