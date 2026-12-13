@@ -1,18 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topher Campbell <chrs2021@gmail.com>
-Subject: [PATCH 09/24] i2c: mt65xx: restore a multi-channel controller's mode through ATF
+Subject: [PATCH 09/25] i2c: mt65xx: restore a multi-channel controller's mode through ATF
 
 The MT6771's i2c at 0x11008000 is shared between channels; the AP's
 channel needs the controller's multi-channel DMA mode, a secure register
 only ATF writes. The SPM's deep sleep resets it and the channel then runs
 no transfer. With mediatek,secure-channel-id the driver asks ATF for it
 at every init, as MediaTek's driver does at resume.
+
+The optional vbus supply for the bus's pull-ups is taken from the
+controller's own node only: the regulator core also looks in child nodes,
+where it found the Type-C controller's vbus-supply, the MT6370's OTG
+boost on the same bus, so the bus waited for a device on itself and
+nothing on it probed.
 ---
- drivers/i2c/busses/i2c-mt65xx.c | 38 ++++++++++++++++++++++++++++++++-
- 1 file changed, 37 insertions(+), 1 deletion(-)
+ drivers/i2c/busses/i2c-mt65xx.c | 59 +++++++++++++++++++++++++++++----
+ 1 file changed, 52 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
-index adcc43a24b5d15f7651be41e5b2a6f914d43df22..d25c7da61334f8d628decd313958c31dfc29a1af 100644
+index adcc43a24b5d15f7651be41e5b2a6f914d43df22..a2326d61ddf49903b117641f76ef6a3e860f72c5 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
 +++ b/drivers/i2c/busses/i2c-mt65xx.c
 @@ -4,6 +4,7 @@
@@ -103,3 +109,31 @@ index adcc43a24b5d15f7651be41e5b2a6f914d43df22..d25c7da61334f8d628decd313958c31d
  	irq = platform_get_irq(pdev, 0);
  	if (irq < 0)
  		return irq;
+@@ -1406,12 +1442,21 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 	i2c->adap.quirks = i2c->dev_comp->quirks;
+ 	i2c->adap.timeout = 2 * HZ;
+ 	i2c->adap.retries = 1;
+-	i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
+-	if (IS_ERR(i2c->adap.bus_regulator)) {
+-		if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
+-			i2c->adap.bus_regulator = NULL;
+-		else
+-			return PTR_ERR(i2c->adap.bus_regulator);
++	/*
++	 * The bus's own pull-up supply only: the regulator core also looks
++	 * for "vbus-supply" in child nodes, and a device on this bus with a
++	 * VBUS supply of its own (a Type-C port controller's, here the
++	 * MT6370's OTG boost on this very bus) would hold the bus back.
++	 */
++	i2c->adap.bus_regulator = NULL;
++	if (of_property_present(pdev->dev.of_node, "vbus-supply")) {
++		i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
++		if (IS_ERR(i2c->adap.bus_regulator)) {
++			if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
++				i2c->adap.bus_regulator = NULL;
++			else
++				return PTR_ERR(i2c->adap.bus_regulator);
++		}
+ 	}
+ 
+ 	ret = mtk_i2c_parse_dt(pdev->dev.of_node, i2c);

@@ -964,6 +964,18 @@ NetAgent's other `+EIF` reports (`ipupdate`, `ipchg`, `ra`, `ifdown`) are not ha
   `cell off` removes the device and tayga and restores forwarding; `cell on` had IPv4 back in 33 s. IPv4 packets marked don't-fragment are limited to
   1380 bytes, as tayga applies `clat`'s 1400 to the IPv6 side too (it reports the limit by ICMP, so TCP is unaffected). `titan-net status` shows `cell_ipv4`.
 - If the PDN goes down while LTE is meant to be up (`AT+CGACT?` inactive at two checks in a row), the daemon takes down `clat` and the address and starts over.
+- **Data for MMS** (2026-12-11). The MMSC is only reachable from the carrier's network, and with Wi-Fi up data never came up, so
+  every MMS (pictures, and all group texts) went out on the IMS PDN, which has no DNS and no way to it, and failed: a group text
+  on 2026-12-07 did. `titan-ims` now asks for data by writing `/run/titan-net/data-wanted` and waits up to 45 s for it; the daemon
+  answers each write (by its time, while under 120 s old) once, with `cell on`, Wi-Fi or not, and without the modem restart the
+  fallback does on a failed start, which would drop the IMS registration. Once up, data stays up as after a fallback; traffic stays
+  on Wi-Fi by metric. With `cell off` titan-ims fails at once with "Cellular data is off". Measured by hand the same day: on Wi-Fi
+  with IMS registered on `ccmni0`, `titan-ltedata --default` brought data up on `ccmni1` in 0.2 s, the IMS registration was
+  untouched, and the MMSC's AAAA resolved through `ccmni1`. Installed the same day (image `deb13-20261129c` is read-only: both
+  binaries in `/var/local/bin`, bound over the image's by `titan-until-image.service` until the next image) and checked after a
+  reboot, on Wi-Fi with data down and IMS registered: a request written as titan-ims writes it was taken 0.9 s later and data was
+  up on `ccmni1` 1.2 s after it, with no new IMS registration; routes in order `wlan0` 600, `ccmni1` 1024, IMS 4096. titan-ims's
+  own side of it (the request and the wait, from a real MMS) has not run yet.
 - `cell off` stops `titan-modem` if the daemon started it, otherwise restarts it: taking down the only PDN detaches the modem.
 - `voice on` keeps the modem up and registered for calls, with `titan-ims` running, whatever data does. It is the default
   for a fresh install since 2026-11-27 (before, a phone without a state file had no calls until `titan-net voice on`); a
@@ -1269,14 +1281,20 @@ network yet).**
   came through at -0.7 dB. `TITAN_IMS_AEC=0` turns it off. Not yet heard in a call.
 - *MMS* (`src/mms.rs`, OMA MMS encapsulation, WSP): a WAP push (assembled from parts if needed) with
   an `m-notification-ind` starts a download in a thread: HTTP GET of its Content-Location with curl,
-  bound to the cellular interface that has the default route, then the `m-retrieve-conf`'s parts are
+  bound to the cellular data interface that has a default route (never the IMS PDN's, metric 4096; with none, titan-net is
+  asked for data, "Network switches"), then the `m-retrieve-conf`'s parts are
   saved in `/var/lib/titan-ims/mms/<time>-<id>/` and an `m-notifyresp-ind` (retrieved) is posted back.
   The message is stored as its text with one `[image: path]` or `[file: path]` line a part; a group (more
-  than one other person on it) is the thread `+1…,+1…`. Sending: `{"cmd": "mms", "to": [...], "text":
+  than one other person on it) is the thread `+1…,+1…`, and since 2026-12-11 its incoming messages
+  keep who wrote them (the `m-retrieve-conf`'s From) in the store's `sender` column, which titan-ims
+  and the messages app each add to an older store when they open it; messages stored before that
+  have none. Sending: `{"cmd": "mms", "to": [...], "text":
   ..., "files": [...]}` posts an `m-send-req` (multipart/mixed, UTF-8 text, the MMSC fills in From) and
   reads the `m-send-conf`'s status. The MMSC comes from `/etc/titan-ims/mms.conf` (`mmsc=`, `proxy=`) or
   from mobile-broadband-provider-info for the SIM's MCC/MNC. The messages app shows the pictures, picks
-  one of the newest in `/root/Pictures` to attach, and takes several numbers for a group.
+  one of the newest in `~/Pictures` to attach, takes several numbers for a group, and in a group names
+  the writer (by contact name where the number is a contact) above the first of each run of their
+  messages.
 - *First MMS from the network* (2026-11-20, T-Mobile, Wi-Fi up): the notification came and was read,
   but the download timed out (curl 28). Two faults. With Wi-Fi up, the system resolver asks Wi-Fi's
   DNS, which gives the MMSC only an A record; curl, bound to the IPv6-only LTE interface, could not

@@ -1,19 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topher Campbell <chrs2021@gmail.com>
-Subject: [PATCH 15/24] arm64: dts: mediatek: add the MT6771 and the Unihertz Titan Pocket
+Subject: [PATCH 15/25] arm64: dts: mediatek: add the MT6771 and the Unihertz Titan Pocket
 
 The MT6771 described on MT8183 bindings (same clocks, pinctrl, power
 domains, display and camera subsystems, IOMMU larbs), and the Titan
 Pocket board: display and panel, keyboard, touchpad, touchscreen, PMICs,
-Type-C, charger, gauge, UFS, USB, audio, connectivity, NFC, sensors, cameras
+Type-C, charger, gauge, UFS, USB (device and host, with the MT6370's OTG
+boost as VBUS), audio, connectivity, NFC, sensors, cameras
 (CAMSV1, ISP pass 2, the sensors' supplies and pins). The LK dtbo labels
 let the bootloader's overlay apply.
 ---
  arch/arm64/boot/dts/mediatek/Makefile         |    3 +
  .../dts/mediatek/mt6771-lk-dtbo-labels.dtsi   |  210 ++
- .../mediatek/mt6771-unihertz-titan-pocket.dts | 1208 +++++++++
+ .../mediatek/mt6771-unihertz-titan-pocket.dts | 1257 +++++++++
  arch/arm64/boot/dts/mediatek/mt6771.dtsi      | 2291 +++++++++++++++++
- 4 files changed, 3712 insertions(+)
+ 4 files changed, 3761 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
 index 8fd7b2bb7a1590341e7bb4ea1ecf039ae3e8eb0d..d80f5fd16f5664930365fc17045cbe226c32fd4a 100644
@@ -253,10 +254,10 @@ index 0000000000000000000000000000000000000000..152fa0a724a2e7e71716a5e3622ae029
 +};
 diff --git a/arch/arm64/boot/dts/mediatek/mt6771-unihertz-titan-pocket.dts b/arch/arm64/boot/dts/mediatek/mt6771-unihertz-titan-pocket.dts
 new file mode 100644
-index 0000000000000000000000000000000000000000..5e54fe7a151a59aa0bce78862aecba6cec4aef78
+index 0000000000000000000000000000000000000000..21530098fba550af49f7947305fee33ebd8d543d
 --- /dev/null
 +++ b/arch/arm64/boot/dts/mediatek/mt6771-unihertz-titan-pocket.dts
-@@ -0,0 +1,1208 @@
+@@ -0,0 +1,1257 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Titan Pocket (MT6771, 720x720 DSI panel, QWERTY keyboard).
@@ -503,6 +504,18 @@ index 0000000000000000000000000000000000000000..5e54fe7a151a59aa0bce78862aecba6c
 +					   "temp_jc";
 +			monitored-battery = <&battery>;
 +			power-supplies = <&mt6370_tcpc>;
++
++			/*
++			 * The OTG boost: 5 V on the USB-C port as a power source
++			 * (&mt6370_tcpc vbus-supply). 1.3 A: at the default 500 mA a
++			 * hub with a HackRF on it tripped the limit every few
++			 * seconds (jarvis-rf, 2026-12-11).
++			 */
++			mt6370_otg_vbus: usb-otg-vbus-regulator {
++				regulator-name = "mt6370-usb-otg-vbus";
++				regulator-min-microamp = <1300000>;
++				regulator-max-microamp = <1300000>;
++			};
 +		};
 +
 +		/*
@@ -606,24 +619,54 @@ index 0000000000000000000000000000000000000000..5e54fe7a151a59aa0bce78862aecba6c
 +		mt6370_tcpc: tcpc {
 +			compatible = "mediatek,mt6370-tcpc";
 +			interrupts-extended = <&pctl 41 IRQ_TYPE_LEVEL_LOW>;
++			/*
++			 * VBUS follows the power role, which is TCPM's: with
++			 * PD the phone can be USB host and still a sink (a hub
++			 * with a charger, after a data role swap), so the
++			 * boost isn't the USB controller's to switch. The boost's
++			 * charger waits for this port's power supply: probe
++			 * without it (the driver looks it up when VBUS is first
++			 * switched).
++			 */
++			vbus-supply = <&mt6370_otg_vbus>;
++			post-init-providers = <&mt6370_otg_vbus>;
 +
 +			connector {
 +				compatible = "usb-c-connector";
 +				label = "USB-C";
-+				data-role = "device";
-+				power-role = "sink";
++				/*
++				 * Dual role: a charger or a computer makes the
++				 * phone a sink and USB device; a hub or device
++				 * on an OTG adapter (Rd) a source and USB host.
++				 * Without PD a hub that has its own charger
++				 * plugged in is a source, so the phone stays a
++				 * device there.
++				 */
++				data-role = "dual";
++				power-role = "dual";
++				try-power-role = "sink";
 +				/*
 +				 * self-powered (a battery): TCPM's port reset
 +				 * opens CC, so a cable already plugged in at
 +				 * boot is seen again (with Rd kept, CC never
 +				 * changed and the chip raised no alert).
-+				 * pd-disable: plain Type-C at 5 V; with PD the
-+				 * port waited for source caps and hard-reset.
-+				 * TCPM then needs typec-power-opmode.
++				 *
++				 * USB PD, 5 V only both ways: as a sink up to
++				 * 3 A (15 W), as a source the boost's 1.3 A.
++				 * Dual role with data role swap, so a hub with
++				 * its own charger can power the phone and still
++				 * have it as USB host.
 +				 */
 +				self-powered;
-+				pd-disable;
-+				typec-power-opmode = "default";
++				source-pdos = <PDO_FIXED(5000, 1300,
++					       PDO_FIXED_DUAL_ROLE |
++					       PDO_FIXED_DATA_SWAP |
++					       PDO_FIXED_USB_COMM)>;
++				sink-pdos = <PDO_FIXED(5000, 3000,
++					     PDO_FIXED_DUAL_ROLE |
++					     PDO_FIXED_DATA_SWAP |
++					     PDO_FIXED_USB_COMM)>;
++				op-sink-microwatt = <15000000>;
 +
 +				port {
 +					typec_con_hs: endpoint {
@@ -940,8 +983,8 @@ index 0000000000000000000000000000000000000000..5e54fe7a151a59aa0bce78862aecba6c
 +};
 +
 +/*
-+ * USB-C as a USB 2.0 device; the role switch belongs to the MT6370
-+ * Type-C controller, which comes later. The controller is a USB 3 IP.
++ * USB-C as a USB 2.0 device or host; the role switch belongs to the
++ * MT6370 Type-C controller, which comes later. The controller is a USB 3 IP.
 + * With both of port0's PHYs powered its PLL, reference and 125 MHz
 + * clocks come up but the U3 MAC never leaves reset (IP_PW_STS1 read
 + * 0x1000d0f, bit 16 clear) and probe timed out, so the device's U3 port
@@ -953,9 +996,9 @@ index 0000000000000000000000000000000000000000..5e54fe7a151a59aa0bce78862aecba6c
 +	mediatek,u3p-dis-msk = <1>;
 +	maximum-speed = "high-speed";
 +	/*
-+	 * Device only for now (the xHCI child stays disabled). The role
-+	 * switch says whether a cable is there: on "none" the forced VBUS
-+	 * session in the PHY ends, so the controller can sleep.
++	 * The role switch says whether a cable is there and which role: on
++	 * "none" the forced VBUS session in the PHY ends, so the controller
++	 * can sleep. VBUS is the Type-C controller's (&mt6370_tcpc).
 +	 */
 +	dr_mode = "otg";
 +	usb-role-switch;
@@ -977,6 +1020,13 @@ index 0000000000000000000000000000000000000000..5e54fe7a151a59aa0bce78862aecba6c
 + */
 +&u2port0 {
 +	mediatek,force-vbus;
++};
++
++/* the host side of the USB-C port (host role); USB 2.0 only, as &ssusb */
++&usb_host {
++	vusb33-supply = <&mt6358_vusb_reg>;
++	mediatek,u3p-dis-msk = <1>;
++	status = "okay";
 +};
 +
 +&btif {

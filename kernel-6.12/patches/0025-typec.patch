@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Topher Campbell <chrs2021@gmail.com>
+Subject: [PATCH 25/25] usb: typec: tcpci_mt6370: VBUS from a late regulator, only the alerts tcpci handles; tcpm: toggle again on Ra alone
+
+tcpci_mt6370: VBUS can be the MT6370's own OTG boost, a regulator of
+the charger cell, which waits for this port's power supply; one that
+isn't there at probe is looked up when VBUS is first switched (a source
+request waits for it up to 10 s), so the probe doesn't wait for it. The
+alert mask is set to the alerts tcpci_irq() handles: the reset default
+also enables FAULT and the VBUS alarms, which it neither clears nor
+counts, and a fault latched across an aborted suspend held the level
+interrupt asserted until the kernel disabled it.
+
+tcpm: the MT6370 stops DRP toggling on Ra alone (a cable's or hub's
+VCONN pin), which TCPM doesn't count as a partner, so a powered hub's Rp
+was never seen. TCPM now goes back to unattached, and toggles again,
+100 ms later.
+---
+ drivers/usb/typec/tcpm/tcpci_mt6370.c | 53 ++++++++++++++++++++++++++-
+ drivers/usb/typec/tcpm/tcpm.c         |  8 ++++
+ 2 files changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/tcpci_mt6370.c b/drivers/usb/typec/tcpm/tcpci_mt6370.c
+index 9cda1005ef01a5a74a5d82e2218983b7ab482102..d361476a7cc74ce1712fd6bce33ef6e3a86a0615 100644
+--- a/drivers/usb/typec/tcpm/tcpci_mt6370.c
++++ b/drivers/usb/typec/tcpm/tcpci_mt6370.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/mod_devicetable.h>
+@@ -25,9 +26,20 @@
+ #define MT6370_VENDOR_ID	0x29CF
+ #define MT6370_TCPC_DID_A	0x2170
+ 
++/*
++ * The alerts tcpci_irq() handles. The ALERT_MASK reset default (0x0fff)
++ * also enables FAULT and the VBUS alarms, which tcpci_irq() neither clears
++ * nor counts as handled: a fault latched across an aborted system suspend
++ * then holds the level interrupt asserted until the kernel disables it.
++ */
++#define MT6370_ALERT_MASK	(TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_TX_FAILED | \
++				 TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_RX_STATUS | \
++				 TCPC_ALERT_RX_HARD_RST | TCPC_ALERT_CC_STATUS)
++
+ struct mt6370_priv {
+ 	struct device *dev;
+ 	struct regulator *vbus;
++	bool vbus_pending;	/* not there at probe: looked up on use */
+ 	struct tcpci *tcpci;
+ 	struct tcpci_data tcpci_data;
+ };
+@@ -50,6 +62,7 @@ static const struct reg_sequence mt6370_reg_init[] = {
+ 
+ static int mt6370_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
+ {
++	__le16 mask;
+ 	u16 did;
+ 	int ret;
+ 
+@@ -58,6 +71,12 @@ static int mt6370_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
+ 	if (ret)
+ 		return ret;
+ 
++	mask = cpu_to_le16(MT6370_ALERT_MASK |
++			   (data->set_vbus ? TCPC_ALERT_POWER_STATUS : 0));
++	ret = regmap_raw_write(data->regmap, TCPC_ALERT_MASK, &mask, sizeof(mask));
++	if (ret)
++		return ret;
++
+ 	ret = regmap_raw_read(data->regmap, TCPC_BCD_DEV, &did, sizeof(u16));
+ 	if (ret)
+ 		return ret;
+@@ -81,7 +100,29 @@ static int mt6370_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
+ {
+ 	struct mt6370_priv *priv = container_of(data, struct mt6370_priv,
+ 						tcpci_data);
+-	int ret;
++	int i, ret;
++
++	/*
++	 * A regulator whose driver probes after us (see probe): look it up
++	 * now. At boot with a sink already plugged in it may still be on its
++	 * way, so a source request waits for it up to 10 s.
++	 */
++	for (i = 0; priv->vbus_pending; i++) {
++		priv->vbus = devm_regulator_get_optional(priv->dev, "vbus");
++		if (!IS_ERR(priv->vbus)) {
++			priv->vbus_pending = false;
++			break;
++		}
++		if (PTR_ERR(priv->vbus) != -EPROBE_DEFER)
++			return PTR_ERR(priv->vbus);
++		if (!source)
++			return 0;
++		if (i == 100) {
++			dev_err(priv->dev, "no vbus regulator: can't source VBUS\n");
++			return -EPROBE_DEFER;
++		}
++		msleep(100);
++	}
+ 
+ 	ret = regulator_is_enabled(priv->vbus);
+ 	if (ret < 0)
+@@ -154,8 +195,16 @@ static int mt6370_tcpc_probe(struct platform_device *pdev)
+ 	priv->tcpci_data.init = mt6370_tcpc_init;
+ 	priv->tcpci_data.set_vconn = mt6370_tcpc_set_vconn;
+ 
++	/*
++	 * VBUS can be the MT6370's own OTG boost, a regulator of the charger
++	 * cell, which waits for this port's power supply ("power-supplies"):
++	 * one that isn't there yet is looked up when VBUS is first switched
++	 * (mt6370_tcpc_set_vbus), so this probe doesn't wait for it.
++	 */
+ 	priv->vbus = devm_regulator_get_optional(dev, "vbus");
+-	if (!IS_ERR(priv->vbus))
++	if (PTR_ERR_OR_ZERO(priv->vbus) == -EPROBE_DEFER)
++		priv->vbus_pending = true;
++	if (!IS_ERR(priv->vbus) || priv->vbus_pending)
+ 		priv->tcpci_data.set_vbus = mt6370_tcpc_set_vbus;
+ 
+ 	priv->tcpci = tcpci_register_port(dev, &priv->tcpci_data);
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 4552cc16278f71eebef813228535b2fa7a83c750..7e9e495114af4b6b5876f377f012f18e6ec29abd 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -5876,6 +5876,14 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
+ 			tcpm_set_state(port, SRC_ATTACH_WAIT, 0);
+ 		else if (tcpm_port_is_sink(port))
+ 			tcpm_set_state(port, SNK_ATTACH_WAIT, 0);
++		else if (!tcpm_port_is_disconnected(port))
++			/*
++			 * Ra alone (a cable's or hub's VCONN pin, CC1 1 and
++			 * CC2 0) is no partner, but a TCPC may stop toggling
++			 * on it (the MT6370 does, and then never saw a powered
++			 * hub's Rp): look again.
++			 */
++			tcpm_set_state(port, unattached_state(port), 100);
+ 		break;
+ 	case CHECK_CONTAMINANT:
+ 		/* Wait for Toggling to be resumed */

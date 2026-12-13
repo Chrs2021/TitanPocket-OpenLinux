@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topher Campbell <chrs2021@gmail.com>
-Subject: [PATCH 07/24] usb: mtu3, phy: mediatek: VBUS session follows the role switch; set the IP up after a reset in suspend
+Subject: [PATCH 07/25] usb: mtu3, phy: mediatek: VBUS session follows the role switch; set the IP up after a reset in suspend
 
 phy-mtk-tphy: a port with mediatek,force-vbus forces the VBUS-valid and
 session signals the PHY's comparator cannot see on this board, and ends
@@ -18,17 +18,25 @@ reports a partner, so the controller no longer suspends under a live
 gadget link; without a cable it suspends and drops its clocks. System
 suspend and resume leave a runtime-suspended controller as it is
 (suspending it again failed and refused the system suspend).
+
+Host mode: the host role sets the PHY's mode to host too (also when the
+controller is host from probe), and for a mediatek,force-vbus port the
+PHY then forces IDDIG to A, VBUS valid and A-valid on and session end
+off; before, the PHY stayed a B-device and nothing enumerated. Leaving
+host waits up to 2 s for the port's USB devices to go: a powered hub's
+devices keep their power when the cable goes, and switching the port
+under their teardown hung the xHCI until a reboot.
 ---
- drivers/phy/mediatek/phy-mtk-tphy.c | 41 +++++++++++++++++++--
- drivers/usb/mtu3/mtu3.h             |  2 ++
- drivers/usb/mtu3/mtu3_core.c        | 31 ++++++++++++++--
- drivers/usb/mtu3/mtu3_dr.c          | 55 +++++++++++++++++++++++++++--
- drivers/usb/mtu3/mtu3_dr.h          |  6 ++++
- drivers/usb/mtu3/mtu3_plat.c        | 25 ++++++++++++-
- 6 files changed, 153 insertions(+), 7 deletions(-)
+ drivers/phy/mediatek/phy-mtk-tphy.c |  47 +++++++++++-
+ drivers/usb/mtu3/mtu3.h             |   2 +
+ drivers/usb/mtu3/mtu3_core.c        |  31 +++++++-
+ drivers/usb/mtu3/mtu3_dr.c          | 113 +++++++++++++++++++++++++++-
+ drivers/usb/mtu3/mtu3_dr.h          |   6 ++
+ drivers/usb/mtu3/mtu3_plat.c        |  25 +++++-
+ 6 files changed, 217 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
-index 3f7095ec5978e3c80836db98a65cabd55061a36e..aa9403de0f8d79a72b666a5d2a141e18fceed212 100644
+index 3f7095ec5978e3c80836db98a65cabd55061a36e..6d20f1c1725eab1555e34d20fb555e007fe9f7c6 100644
 --- a/drivers/phy/mediatek/phy-mtk-tphy.c
 +++ b/drivers/phy/mediatek/phy-mtk-tphy.c
 @@ -111,6 +111,9 @@
@@ -87,7 +95,7 @@ index 3f7095ec5978e3c80836db98a65cabd55061a36e..aa9403de0f8d79a72b666a5d2a141e18
  	if (tphy->pdata->avoid_rx_sen_degradation && index) {
  		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
  
-@@ -950,6 +973,19 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+@@ -950,10 +973,29 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
  	switch (mode) {
  	case PHY_MODE_USB_DEVICE:
  		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
@@ -107,7 +115,17 @@ index 3f7095ec5978e3c80836db98a65cabd55061a36e..aa9403de0f8d79a72b666a5d2a141e18
  		break;
  	case PHY_MODE_USB_HOST:
  		tmp |= P2C_FORCE_IDDIG;
-@@ -1149,6 +1185,7 @@ static void phy_parse_property(struct mtk_tphy *tphy,
+ 		tmp &= ~P2C_RG_IDDIG;
++		/* we drive VBUS: an A-device session, valid until "no cable" */
++		if (instance->force_vbus) {
++			instance->vbus_off = false;
++			tmp |= P2C_RG_VBUSVALID | P2C_RG_AVALID;
++			tmp &= ~P2C_RG_SESSEND;
++		}
+ 		break;
+ 	case PHY_MODE_USB_OTG:
+ 		tmp &= ~(P2C_FORCE_IDDIG | P2C_RG_IDDIG);
+@@ -1149,6 +1191,7 @@ static void phy_parse_property(struct mtk_tphy *tphy,
  		return;
  
  	instance->bc12_en = device_property_read_bool(dev, "mediatek,bc12");
@@ -186,10 +204,19 @@ index ca8cb6c3a01bf93bc5fa1a885d8ec90b653dc1b0..50340a24f16b8dd5759cf4f9a2313053
  	return 0;
  }
 diff --git a/drivers/usb/mtu3/mtu3_dr.c b/drivers/usb/mtu3/mtu3_dr.c
-index 8191b7ed3852107a4ddd55b39fc53987eb56fef6..878af50c1bad0eb3ccf444c0ed3c120791534793 100644
+index 8191b7ed3852107a4ddd55b39fc53987eb56fef6..71e4bcbfdab92e2ef16848d332354b154a4f2c6c 100644
 --- a/drivers/usb/mtu3/mtu3_dr.c
 +++ b/drivers/usb/mtu3/mtu3_dr.c
-@@ -124,6 +124,30 @@ int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
+@@ -7,6 +7,8 @@
+  * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
+  */
+ 
++#include <linux/delay.h>
++
+ #include "mtu3.h"
+ #include "mtu3_dr.h"
+ #include "mtu3_debug.h"
+@@ -124,6 +126,82 @@ int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
  	return 0;
  }
  
@@ -217,10 +244,62 @@ index 8191b7ed3852107a4ddd55b39fc53987eb56fef6..878af50c1bad0eb3ccf444c0ed3c1207
 +			     on ? PHY_MODE_USB_DEVICE : PHY_MODE_INVALID);
 +}
 +
++/*
++ * The PHYs to host mode: ID pin forced to A, and where they force the
++ * VBUS session (tphy "mediatek,force-vbus") a valid A-device session. The
++ * IPPC force bits alone (ssusb_set_force_mode) leave the PHY a B-device
++ * with the session ended, and nothing enumerates.
++ */
++static void ssusb_phy_host(struct ssusb_mtk *ssusb)
++{
++	int i;
++
++	for (i = 0; i < ssusb->num_phys; i++)
++		phy_set_mode(ssusb->phys[i], PHY_MODE_USB_HOST);
++}
++
++struct ssusb_host_devs {
++	struct device *ssusb;
++	int n;
++};
++
++static int ssusb_count_host_dev(struct usb_device *udev, void *data)
++{
++	struct ssusb_host_devs *d = data;
++
++	if (udev->parent && udev->bus->controller &&
++	    udev->bus->controller->parent == d->ssusb)
++		d->n++;
++	return 0;
++}
++
++/*
++ * Leaving host: wait up to 2 s until the hub driver has let go of the
++ * devices on port0. A self-powered hub's devices keep power when the
++ * cable goes, so they are torn down one by one (Disable Slot commands);
++ * switching the port under the xHCI meanwhile hung it ("HC died", a hub
++ * with its own charger unplugged, 2026-12-11), and host mode didn't come
++ * back until a reboot.
++ */
++static void ssusb_host_wait_detach(struct ssusb_mtk *ssusb)
++{
++	struct ssusb_host_devs d = { .ssusb = ssusb->dev };
++	int i;
++
++	for (i = 0; i < 40; i++) {
++		d.n = 0;
++		usb_for_each_dev(&d, ssusb_count_host_dev);
++		if (!d.n)
++			return;
++		msleep(50);
++	}
++	dev_warn(ssusb->dev, "leaving host with %d USB devices attached\n", d.n);
++}
++
  static void ssusb_mode_sw_work(struct work_struct *work)
  {
  	struct otg_switch_mtk *otg_sx =
-@@ -131,10 +155,25 @@ static void ssusb_mode_sw_work(struct work_struct *work)
+@@ -131,10 +209,25 @@ static void ssusb_mode_sw_work(struct work_struct *work)
  	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
  	struct mtu3 *mtu = ssusb->u3d;
  	enum usb_role desired_role = otg_sx->desired_role;
@@ -246,24 +325,36 @@ index 8191b7ed3852107a4ddd55b39fc53987eb56fef6..878af50c1bad0eb3ccf444c0ed3c1207
  	if (desired_role == USB_ROLE_NONE) {
  		/* the default mode is host as probe does */
  		desired_role = USB_ROLE_HOST;
-@@ -142,8 +181,14 @@ static void ssusb_mode_sw_work(struct work_struct *work)
+@@ -142,8 +235,15 @@ static void ssusb_mode_sw_work(struct work_struct *work)
  			desired_role = USB_ROLE_DEVICE;
  	}
  
 -	if (current_role == desired_role)
 -		return;
 +	if (current_role == desired_role) {
-+		if (desired_role == USB_ROLE_DEVICE) {
-+			pm_runtime_get_sync(ssusb->dev);
++		pm_runtime_get_sync(ssusb->dev);
++		if (desired_role == USB_ROLE_DEVICE)
 +			ssusb_phy_vbus(ssusb, partner);
-+			pm_runtime_put(ssusb->dev);
-+		}
++		else	/* host since probe: the PHYs weren't set for it */
++			ssusb_phy_host(ssusb);
++		pm_runtime_put(ssusb->dev);
 +		goto out;
 +	}
  
  	dev_dbg(ssusb->dev, "set role : %s\n", usb_role_string(desired_role));
  	mtu3_dbg_trace(ssusb->dev, "set role : %s", usb_role_string(desired_role));
-@@ -162,6 +207,7 @@ static void ssusb_mode_sw_work(struct work_struct *work)
+@@ -154,14 +254,18 @@ static void ssusb_mode_sw_work(struct work_struct *work)
+ 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
+ 		mtu3_stop(mtu);
+ 		switch_port_to_host(ssusb);
++		ssusb_phy_host(ssusb);
+ 		ssusb_set_vbus(otg_sx, 1);
+ 		ssusb->is_host = true;
+ 		break;
+ 	case USB_ROLE_DEVICE:
++		if (current_role == USB_ROLE_HOST)
++			ssusb_host_wait_detach(ssusb);
+ 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
  		ssusb->is_host = false;
  		ssusb_set_vbus(otg_sx, 0);
  		switch_port_to_device(ssusb);
@@ -271,7 +362,7 @@ index 8191b7ed3852107a4ddd55b39fc53987eb56fef6..878af50c1bad0eb3ccf444c0ed3c1207
  		mtu3_start(mtu);
  		break;
  	case USB_ROLE_NONE:
-@@ -169,6 +215,11 @@ static void ssusb_mode_sw_work(struct work_struct *work)
+@@ -169,6 +273,11 @@ static void ssusb_mode_sw_work(struct work_struct *work)
  		dev_err(ssusb->dev, "invalid role\n");
  	}
  	pm_runtime_put(ssusb->dev);

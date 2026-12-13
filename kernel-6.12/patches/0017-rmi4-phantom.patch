@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Topher Campbell <chrs2021@gmail.com>
-Subject: [PATCH 17/24] Input: synaptics-rmi4: re-baseline the controller on phantom touches
+Subject: [PATCH 17/25] Input: synaptics-rmi4: re-baseline the controller on phantom touches
 
 Some controllers' baseline goes bad after a while (the Unihertz Titan
 Pocket's keyboard touchpad), and they then report contacts nobody makes,
